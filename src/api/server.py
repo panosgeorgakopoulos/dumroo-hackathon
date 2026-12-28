@@ -260,7 +260,8 @@ def create_app(
 
 
 def serve(db_path: str | Path, port: int = config.PORT) -> None:
-    """Run on localhost only, and end open event streams as soon as Ctrl+C arrives."""
+    """Run on localhost only by default (or 0.0.0.0 when VERIMESH_PUBLIC=1)."""
+    import os
     import uvicorn
 
     app = create_app(db_path, canary_rate=config.CANARY_RATE)
@@ -270,5 +271,8 @@ def serve(db_path: str | Path, port: int = config.PORT) -> None:
             app.state.runtime.closing = True
             super().handle_exit(sig, frame)
 
-    settings = uvicorn.Config(app, host=config.HOST, port=port, timeout_graceful_shutdown=5)
+    public = os.environ.get("VERIMESH_PUBLIC", "").lower() in {"1", "true", "yes"}
+    host = os.environ.get("HOST", "0.0.0.0" if public else config.HOST)
+    resolved_port = int(os.environ.get("PORT", str(port)))
+    settings = uvicorn.Config(app, host=host, port=resolved_port, timeout_graceful_shutdown=5)
     Server(settings).run()

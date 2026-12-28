@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: verimesh
+    runtime: docker
+    plan: free
+    numInstances: 1
+    envVars:
+      - key: VERIMESH_PUBLIC
+        value: "1"

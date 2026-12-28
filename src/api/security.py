@@ -6,6 +6,7 @@ same browser from driving the controls.
 
 from __future__ import annotations
 
+import os
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
@@ -26,9 +27,14 @@ def _is_local(netloc: str) -> bool:
         return False
 
 
+def _is_public_mode() -> bool:
+    return os.environ.get("VERIMESH_PUBLIC", "").lower() in {"1", "true", "yes"}
+
+
 def rejection_reason(request: Request) -> str | None:
     host = request.headers.get("host", "")
-    if not _is_local(host):
+    public = _is_public_mode()
+    if not public and not _is_local(host):
         return "Host header is not a local address."
     origin = request.headers.get("origin")
     if request.method in SAFE_METHODS or origin is None:
@@ -37,7 +43,7 @@ def rejection_reason(request: Request) -> str | None:
         netloc = urlsplit(origin).netloc
     except ValueError:
         netloc = ""
-    if netloc == host and _is_local(netloc):
+    if netloc == host and (public or _is_local(netloc)):
         return None
     return "Origin is not this control panel."
 
