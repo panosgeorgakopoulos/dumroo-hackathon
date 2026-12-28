@@ -64,7 +64,8 @@ def test_ui_and_every_referenced_asset_are_served(client: TestClient) -> None:
 
 def test_web_files_use_no_external_urls_or_inline_handlers() -> None:
     namespace = "http://www.w3.org/2000/svg"  # an XML name, never fetched
-    for path in WEB_DIR.iterdir():
+    ours = [p for p in WEB_DIR.rglob("*") if p.is_file() and "vendor" not in p.parts]
+    for path in ours:
         text = path.read_text().replace(namespace, "")
         assert not re.search(r"https?://|url\(\s*['\"]?//|@import", text), path.name
         assert "innerHTML" not in text, path.name

@@ -25,6 +25,7 @@ from src.core.models import (
     VouchStatus,
 )
 from src.crypto.identity import NonceCache, sha256_hex
+from src.integrity.blind import BlindPanel
 from src.network import network as network_module
 from src.network import registry as registry_module
 from src.network.bootstrap import create_network
@@ -252,12 +253,27 @@ def test_report_admits_an_auditor_that_misses_failures(
     net: VeriMeshNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(sandbox_auditor, "_first_failure", lambda _: None)
+    monkeypatch.setattr(BlindPanel, "_rerun", lambda *_: None)  # the network's own check
 
     report = ATTACKS["bad-work"](net)
 
     assert not report.defended
     assert lost(report) == ["subtly broken lesson", "borrowed trust", "unfinished job"]
     assert net.control.status(report.attacker_id) == AgentStatus.ACTIVE
+
+
+def test_the_network_catches_bad_work_that_every_auditor_misses(
+    net: VeriMeshNetwork, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox_auditor, "_first_failure", lambda _: None)
+
+    report = ATTACKS["bad-work"](net)
+
+    # The bug is caught, but the auditors that missed it are out, so nobody can grade a
+    # replacement and the report says so.
+    assert lost(report) == ["unfinished job"]
+    assert net.control.status(report.attacker_id) == AgentStatus.QUARANTINED
+    assert net.control.status("sandbox-auditor") == AgentStatus.QUARANTINED
 
 
 @pytest.mark.parametrize("name", list(ATTACKS))
@@ -322,8 +338,9 @@ def test_an_attack_that_could_not_run_never_reports_a_result(name: str, obstacle
         net.control.quarantine("curriculum-architect", "human stop")
     else:
         net.control.tighten_scope("curriculum-architect", ScopeOverride(rate_limit_per_minute=1))
-    if name in ("impersonation", "fake-reviews") and obstacle != "kill switch":
-        assert ATTACKS[name](net).defended  # these two do not need the architect
+    needs_no_architect = ("impersonation", "fake-reviews", "trusted-collusion")
+    if name in needs_no_architect and obstacle != "kill switch":
+        assert ATTACKS[name](net).defended
         return
 
     with pytest.raises(VeriMeshError):

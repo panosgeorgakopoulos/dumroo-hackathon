@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+MAX_LESSON_CHARS = 20_000  # lesson text comes from other agents: bound the work it can cause
+
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -34,6 +36,8 @@ class Action(StrEnum):
     SUBMIT_REVIEW = "submit_review"
     VOUCH = "vouch"
     POST = "post"
+    BID = "bid"
+    SET_VOUCH_POLICY = "set_vouch_policy"
 
 
 class AgentStatus(StrEnum):
@@ -90,6 +94,11 @@ class LedgerKind(StrEnum):
     POST = "post"
     WORKFLOW = "workflow"
     ATTACK_REPORT = "attack_report"
+    BLIND_AUDIT = "blind_audit"
+    SEMANTIC_AUDIT = "semantic_audit"
+    CANARY = "canary"
+    VOUCH_POLICY = "vouch_policy"
+    BID = "bid"
 
 
 # --- Identity and permissions ------------------------------------------------
@@ -229,7 +238,7 @@ class LessonContract(Model):
 class LessonDraft(Model):
     """What a LessonStrategy (deterministic or LLM) returns."""
 
-    lesson_markdown: str
+    lesson_markdown: str = Field(max_length=MAX_LESSON_CHARS)
     reference_code: str
     exercises: list[str]
 
@@ -238,7 +247,7 @@ class LessonArtifact(Model):
     contract_id: str
     author_id: str
     topic: str
-    lesson_markdown: str
+    lesson_markdown: str = Field(max_length=MAX_LESSON_CHARS)
     reference_code: str
     exercises: list[str]
     status: str = "completed"
@@ -341,12 +350,98 @@ class ReputationChange(Model):
     reason: str
 
 
+class VrfDraw(Model):
+    """A blind draw anyone can check: `proof` signs (task_id, epoch_seed), output = sha256(proof)."""
+
+    task_id: str
+    epoch_seed: str
+    public_key: str
+    proof: str
+    output: str
+    pool: list[str]  # eligible agents, sorted
+    chosen: list[str]
+
+
+class ClaimStatus(StrEnum):
+    SUPPORTED = "supported"
+    CONTRADICTED = "contradicted"
+    UNVERIFIED = "unverified"  # the engine has no way to check this kind of claim
+
+
+class ClaimCheck(Model):
+    claim: str  # the sentence, as written in the lesson
+    kind: str  # "complexity" | "precondition" | "control_flow" | "edge_case" | "behaviour"
+    status: ClaimStatus
+    evidence: str
+    counterexample: TestCase | None = None  # an input whose real output disproves the claim
+    observed: Any = None
+
+
+class SemanticReport(Model):
+    engine: str
+    status: ClaimStatus  # CONTRADICTED if any claim is; else SUPPORTED if any is
+    claims: list[ClaimCheck] = []
+
+
+class AuditVote(Model):
+    auditor_id: str
+    source: str  # "assigned" | "blind" | "network"
+    verdict: Verdict
+    receipt_id: str | None = None
+
+
+class DualVerificationReceipt(Model):
+    """Both tracks of one audit, signed by the network."""
+
+    receipt_id: str
+    contract_id: str
+    artifact_hash: str
+    code_status: Verdict
+    semantic_status: ClaimStatus
+    final_verdict: Verdict
+    draw: VrfDraw | None = None
+    votes: list[AuditVote] = []
+    semantic: SemanticReport | None = None
+    issued_at: float
+    network_signature: str = ""
+
+    def signing_payload(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude={"network_signature"})
+
+
+class CanaryResult(Model):
+    canary_id: str
+    auditor_id: str
+    truth: Verdict
+    observed: Verdict
+    caught: bool  # the auditor got a known answer wrong
+    mutant: str | None = None
+    changes: list[ReputationChange] = []
+
+
+class StakeQuote(Model):
+    """What one agent must put at risk for one task, and why."""
+
+    agent_id: str
+    base: float
+    amount: float
+    multiplier: float
+    reasons: list[str]
+
+
+class VouchPolicy(Model):
+    voucher_id: str
+    max_proteges: int = Field(default=3, ge=0, le=10)
+    max_at_risk: float = Field(default=45.0, ge=0.0, le=100.0)
+
+
 class SettlementResult(Model):
     contract_id: str
     verdict: Verdict
     receipt: TaskReceipt
     changes: list[ReputationChange]
     quarantine: list[str] = []  # agents the control plane must now quarantine
+    dual: DualVerificationReceipt | None = None
 
 
 class ReviewSubmission(Model):
@@ -411,6 +506,66 @@ class LedgerVerification(Model):
     head_hash: str
     first_bad_seq: int | None = None
     reason: str = "chain intact"
+
+
+class SignedTreeHead(Model):
+    """The network's signature over the whole log at one size."""
+
+    tree_size: int
+    root_hash: str
+    head_hash: str  # entry_hash of the last entry, tying the tree to the chain
+    timestamp: float
+    signature: str = ""
+
+    def signing_payload(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude={"signature"})
+
+
+class ProofStep(Model):
+    side: str  # "left" | "right": where the sibling sits
+    hash: str
+
+
+class InclusionProof(Model):
+    """Everything needed to check one entry without trusting the server."""
+
+    entry: LedgerEntry
+    preimage: str  # canonical JSON text whose sha256 is entry.entry_hash
+    leaf_hash: str  # sha256(0x00 || entry_hash bytes)
+    path: list[ProofStep]  # parent = sha256(0x01 || left || right)
+    tree_head: SignedTreeHead
+    tree_head_payload: str  # canonical JSON text covered by tree_head.signature
+    network_public_key: str
+
+
+# --- Red-team arena ----------------------------------------------------------
+
+
+class ArenaParams(Model):
+    sybil_count: int = Field(default=6, ge=2, le=12)
+    collusion_size: int = Field(default=3, ge=1, le=6)  # newcomers a trusted pair tries to lift
+    canary_rate: float = Field(default=0.2, ge=0.0, le=1.0)
+    bug_subtlety: float = Field(default=0.6, ge=0.0, le=1.0)
+
+
+class ArenaMetric(Model):
+    key: str
+    label: str
+    value: float
+    unit: str = ""  # "", "%", "rep", "s"
+    good: bool | None = None  # None means neutral
+
+
+class MonteCarloReport(Model):
+    params: ArenaParams
+    trials: int
+    seed: int
+    model: str  # one sentence: which rules are real, what is simulated
+    survival_rate: float  # share of trials where an attacker ends above its start and unflagged
+    ci95: list[float]  # [low, high]
+    metrics: list[ArenaMetric]
+    histogram: list[int]  # best attacker's final reputation, ten bins from 0 to 100
+    duration_ms: float
 
 
 # --- Results shown to humans -------------------------------------------------
@@ -492,3 +647,14 @@ class NetworkSnapshot(Model):
     ledger_head_seq: int
     ledger_head_hash: str
     network_public_key: str
+
+
+class ArenaLiveReport(Model):
+    """A tuned attack run for real, through the front door of the live network."""
+
+    params: ArenaParams
+    reports: list[AttackReport]
+    canaries: list[CanaryResult] = []
+    metrics: list[ArenaMetric]
+    key_seqs: list[int]  # ledger entries worth opening in the proof inspector
+    defended: bool

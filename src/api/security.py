@@ -33,7 +33,10 @@ def rejection_reason(request: Request) -> str | None:
     origin = request.headers.get("origin")
     if request.method in SAFE_METHODS or origin is None:
         return None
-    netloc = urlsplit(origin).netloc
+    try:
+        netloc = urlsplit(origin).netloc
+    except ValueError:
+        netloc = ""
     if netloc == host and _is_local(netloc):
         return None
     return "Origin is not this control panel."

@@ -7,9 +7,12 @@ request on stdin and writes one JSON line per message on stdout.
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import json
+import keyword
 import os
 import resource
+import signal
 import sys
 import types
 from typing import Any
@@ -43,20 +46,55 @@ def _limit(name: str, soft: int, hard: int) -> list[str]:
 def _apply_limits(cpu_seconds: int, memory_bytes: int) -> list[str]:
     layers = _limit("cpu", cpu_seconds, cpu_seconds + 1)
     layers += _limit("fsize", 0, 0)
-    layers += _limit("nproc", 0, 0)
     layers += _limit("nofile", 64, 64)
     if _limit("as", memory_bytes, memory_bytes):  # refused on macOS
         layers.append("rlimit_memory")
     return layers
 
 
-def _restricted_builtins(request: dict[str, Any]) -> dict[str, Any]:
-    allowed = set(request["allowed_imports"])
+def _annotations(cls: Any) -> dict[str, Any]:
+    """Read annotations the way `dataclass` itself does on this Python version."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
 
-    def guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name not in allowed:
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.FORWARDREF)
+    return cls.__dict__.get("__annotations__", {})
+
+
+def _checked_dataclass(cls: Any = None, /, **options: Any) -> Any:
+    """`dataclasses.dataclass` writes field names into source code, so check them first."""
+    if cls is None:
+        return lambda decorated: _checked_dataclass(decorated, **options)
+    for name in _annotations(cls):
+        plain = type(name) is str and name.isidentifier() and not keyword.iskeyword(name)
+        if not plain or name.startswith("__"):
+            raise TypeError(f"field name is not a plain identifier: {str(name)[:60]!r}")
+    return dataclasses.dataclass(cls, **options)
+
+
+def _stable_hash(value: Any) -> int:
+    """`hash` for values. Identity hashes are memory addresses and would not replay."""
+    if builtins.type(value).__hash__ is object.__hash__ and value is not None:
+        raise TypeError("hash of an object identity is not reproducible")
+    return builtins.hash(value)
+
+
+def _restricted_builtins(request: dict[str, Any]) -> dict[str, Any]:
+    allowed: dict[str, list[str]] = request["allowed_members"]
+
+    def guarded_import(
+        name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0
+    ) -> Any:
+        if name not in allowed or level:
             raise ImportError(f"import of '{name}' is not allowed")
-        return builtins.__import__(name, *args, **kwargs)
+        # A copy holding only the allowed members: `dataclasses.sys` does not exist here.
+        real, view = builtins.__import__(name), types.ModuleType(name)
+        for member in allowed[name]:
+            if hasattr(real, member):
+                view.__dict__[member] = getattr(real, member)
+        if name == "dataclasses":
+            view.__dict__["dataclass"] = _checked_dataclass
+        return view
 
     safe = {
         name: value
@@ -64,6 +102,7 @@ def _restricted_builtins(request: dict[str, Any]) -> dict[str, Any]:
         if name not in request["forbidden_names"]
     }
     safe["__import__"] = guarded_import
+    safe["hash"] = _stable_hash
     return safe
 
 
@@ -96,19 +135,80 @@ def _run_one(
     return {"value": value, "mutated": mutated}
 
 
+def _test_process(
+    write_end: int, request: dict[str, Any], args: list[Any], safe: dict[str, Any]
+) -> None:
+    """The forked process for one test. Never returns."""
+    status = 1
+    try:
+        os.dup2(write_end, 1)  # its own channel: it cannot forge another test's result
+        os.close(write_end)
+        _limit("nproc", 0, 0)
+        try:
+            code = compile(request["code"], "submission", "exec")
+            outcome = _run_one(code, request["function_name"], args, safe)
+            _send(outcome)
+        except BaseException as error:  # whatever the code raises is its own failure
+            _send({"error": f"{type(error).__name__}: {str(error)[:200]}"})
+        status = 0
+    finally:
+        os._exit(status)
+
+
+def _run_forked(
+    request: dict[str, Any], args: list[Any], safe: dict[str, Any]
+) -> tuple[dict[str, Any], float]:
+    """One test in a copy of this untouched process: nothing it changes outlives it."""
+    read_end, write_end = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_end)
+        _test_process(write_end, request, args, safe)
+    os.close(write_end)
+    data = bytearray()
+    while len(data) <= request["output_bytes"] and (chunk := os.read(read_end, 65536)):
+        data += chunk
+    os.close(read_end)
+    too_long = len(data) > request["output_bytes"]
+    if too_long:
+        os.kill(pid, signal.SIGKILL)
+    _, status, usage = os.wait4(pid, 0)
+    spent = usage.ru_utime + usage.ru_stime
+    # The host polls memory, which a quick spike can slip past. The kernel's peak cannot.
+    peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    exit_code = os.waitstatus_to_exitcode(status)
+    if peak > request["memory_bytes"]:
+        return {"error": "memory limit exceeded"}, spent
+    if too_long:
+        return {"error": "output limit exceeded"}, spent
+    if exit_code == -signal.SIGXCPU:
+        return {"error": "timeout: exceeded the CPU limit"}, spent
+    if exit_code or not data.endswith(b"\n"):
+        return {"error": f"process stopped early (exit status {exit_code})"}, spent
+    try:
+        return json.loads(data), spent
+    except ValueError:
+        return {"error": "the test process sent an unreadable message"}, spent
+
+
 def main() -> None:
     request = json.load(sys.stdin)
     sys.stdout = sys.stderr = _Discard()
     layers = _apply_limits(request["cpu_seconds"], request["memory_bytes"])
-    _send({"layers": [*layers, "restricted_builtins"]})
+    layers += ["rlimit_nproc", "fork_per_test", "memory_peak_check", "restricted_builtins"]
+    _send({"layers": layers})
     safe = _restricted_builtins(request)
+    for name in request["allowed_members"]:
+        __import__(name)  # loaded once here, so every fork starts with them
+    budget = float(request["cpu_seconds"])  # shared by all tests, as one process had
     for index, args in enumerate(request["args"]):
-        try:
-            code = compile(request["code"], "submission", "exec")
-            outcome = _run_one(code, request["function_name"], args, safe)
-            _send({"index": index, **outcome})
-        except BaseException as error:  # whatever the code raises is its own failure
-            _send({"index": index, "error": f"{type(error).__name__}: {str(error)[:200]}"})
+        outcome, spent = _run_forked(request, args, safe)
+        budget -= spent
+        _send({**outcome, "index": index})
+        if budget <= 0 or outcome.get("error") == "timeout: exceeded the CPU limit":
+            for skipped in range(index + 1, len(request["args"])):
+                _send({"index": skipped, "error": "timeout: exceeded the CPU limit"})
+            break
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ SCOPE = PermissionScope(
         Action.POST,
     ],
     max_risk_tier=RiskTier.PRODUCE_CONTENT,
-    rate_limit_per_minute=120,
+    rate_limit_per_minute=600,  # it opens every job, so repeated demo runs all land on it
 )
 
 

@@ -21,20 +21,24 @@ from src.core.exceptions import (
 )
 from src.core.interfaces import Clock, DatabaseAPI, KeyPairAPI, LedgerAPI
 from src.core.models import (
+    AgentStatus,
     LedgerKind,
     ReputationChange,
     ReviewOutcome,
     ReviewSubmission,
     SettlementResult,
+    StakeQuote,
     SybilReport,
     TaskContract,
     TaskReceipt,
+    TaskSpec,
     Verdict,
+    VouchPolicy,
     VouchRecord,
     VouchStatus,
 )
 from src.crypto.identity import verify_payload
-from src.trust import sybil
+from src.trust import economics, sybil
 
 NETWORK = "network"  # ledger actor for decisions the network itself makes
 
@@ -94,6 +98,11 @@ class TrustEngine:
                 (agent_id, owner_id, score),
             )
             self._log(LedgerKind.GENESIS, agent_id, {"owner_id": owner_id, "reputation": score})
+            now = self._clock()
+            self._db.execute(
+                "INSERT OR IGNORE INTO agent_activity VALUES (?, ?, ?, ?)",
+                (agent_id, now, now, now),
+            )
 
     # --- reads ---------------------------------------------------------------
 
@@ -103,7 +112,7 @@ class TrustEngine:
     def effective_reputation(self, agent_id: str) -> float:
         """Reputation plus vouch lift. The lift opens doors but adds no review power."""
         real = self.reputation(agent_id)
-        collateral = sum(v.collateral for v in self.active_vouches(agent_id))
+        collateral = sum(v.collateral for v in self._standing_vouches(agent_id))
         lifted = min(config.VOUCH_EFFECTIVE_CAP, real + collateral * config.VOUCH_LIFT)
         return max(real, lifted)
 
@@ -149,6 +158,14 @@ class TrustEngine:
             if v.status == VouchStatus.ACTIVE and newcomer_id in (None, v.newcomer_id)
         ]
 
+    def _standing_vouches(self, newcomer_id: str) -> list[VouchRecord]:
+        """Active vouches from agents that are themselves allowed to act."""
+        rows = self._db.query(
+            "SELECT agent_id FROM agent_status WHERE status != ?", (AgentStatus.ACTIVE.value,)
+        )
+        stopped = {row["agent_id"] for row in rows}
+        return [v for v in self.active_vouches(newcomer_id) if v.voucher_id not in stopped]
+
     def all_vouches(self) -> list[VouchRecord]:
         rows = self._db.query("SELECT * FROM vouches ORDER BY created_at, rowid")
         return [VouchRecord(**dict(row)) for row in rows]
@@ -185,6 +202,120 @@ class TrustEngine:
                 {"contract_id": contract_id, "amount": bond["amount"]},
             )
 
+    # --- stake pricing, decay and policies -------------------------------------
+
+    def quote_stake(self, agent_id: str, spec: TaskSpec) -> StakeQuote:
+        verified = int(self._agent(agent_id)["completed"])
+        # Only fraud and full-pay successes count, so free or discounted work
+        # cannot dilute a failure. The window is a count, so waiting does not clear it.
+        recent = self._db.query(
+            "SELECT passed FROM settlement_paths WHERE worker_id = ? AND (passed = 0 OR gain >= ?) "
+            "ORDER BY rowid DESC LIMIT ?",
+            (agent_id, config.SUCCESS_GAIN_MIN, economics.RECENT_WINDOW),
+        )
+        failures = sum(not row["passed"] for row in recent)
+        amount, reasons = economics.stake_price(
+            spec.bond, spec.max_risk_tier.value, verified, failures, len(recent)
+        )
+        return StakeQuote(
+            agent_id=agent_id,
+            base=spec.bond,
+            amount=amount,
+            multiplier=amount / spec.bond if spec.bond else 1.0,
+            reasons=reasons,
+        )
+
+    def tick(self) -> None:
+        """Apply any decay that is due. Called before every dispatched message."""
+        now = self._clock()
+        # One read finds both kinds of work, so an idle tick opens no transaction.
+        due = self._db.query(
+            "SELECT r.agent_id, a.agent_id AS known FROM reputation r "
+            "LEFT JOIN agent_activity a USING (agent_id) WHERE a.agent_id IS NULL "
+            "OR (r.score > ? AND ? - MAX(a.last_active + ?, a.decayed_at) >= ?)",
+            (
+                config.DECAY_BASELINE,
+                now,
+                config.DECAY_GRACE_SECONDS,
+                economics.DECAY_STEP_SECONDS,
+            ),
+        )
+        if not due:
+            return
+        with self._db.transaction():
+            for row in due:
+                if row["known"] is None:  # older database: its grace period starts now
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO agent_activity VALUES (?, ?, ?, ?)",
+                        (row["agent_id"], now, now, now),
+                    )
+                else:
+                    self._decay(row["agent_id"])
+
+    def _decay(self, agent_id: str) -> None:
+        row = self._db.one("SELECT * FROM agent_activity WHERE agent_id = ?", (agent_id,))
+        if row is None:
+            return
+        start = max(row["last_active"] + config.DECAY_GRACE_SECONDS, row["decayed_at"])
+        seconds = economics.decay_steps(start, self._clock())
+        if not seconds:
+            return
+        self._db.execute(
+            "UPDATE agent_activity SET decayed_at = ? WHERE agent_id = ?",
+            (start + seconds, agent_id),
+        )
+        score = self.reputation(agent_id)
+        committed = score - self.free_bond(agent_id)
+        after = economics.decayed_score(score, seconds, committed)
+        if after < score:
+            self._change(agent_id, after - score, "inactive: reputation decays")
+
+    def _touch(self, *agent_ids: str) -> None:
+        """Record real activity. Decay already owed is booked first, not forgiven."""
+        now = self._clock()
+        for agent_id in agent_ids:
+            self._decay(agent_id)
+            self._db.execute(
+                "INSERT INTO agent_activity VALUES (?, ?, ?, ?) ON CONFLICT(agent_id) "
+                "DO UPDATE SET last_active = excluded.last_active, "
+                "decayed_at = excluded.decayed_at",
+                (agent_id, now, now, now),
+            )
+
+    def vouch_policy(self, voucher_id: str) -> VouchPolicy:
+        row = self._db.one(
+            "SELECT policy_json FROM vouch_policies WHERE voucher_id = ?", (voucher_id,)
+        )
+        if row is None:
+            return VouchPolicy(voucher_id=voucher_id)
+        return VouchPolicy.model_validate_json(row["policy_json"])
+
+    def set_vouch_policy(self, policy: VouchPolicy) -> VouchPolicy:
+        with self._db.transaction():
+            self._db.execute(
+                "INSERT OR REPLACE INTO vouch_policies VALUES (?, ?)",
+                (policy.voucher_id, policy.model_dump_json()),
+            )
+            details = policy.model_dump(mode="json")
+            self._log(LedgerKind.VOUCH_POLICY, policy.voucher_id, details, actor=policy.voucher_id)
+        return policy
+
+    def punish_auditor(self, agent_id: str, reason: str) -> ReputationChange:
+        """For an auditor that vouched for work the network has proved wrong."""
+        with self._db.transaction():
+            penalty = config.FALSE_ATTESTATION_SLASH
+            self._log(LedgerKind.SLASH, agent_id, {"amount": penalty, "reason": reason})
+            self._db.execute(
+                "UPDATE reputation SET failed = failed + 1 WHERE agent_id = ?", (agent_id,)
+            )
+            change = self._change(agent_id, -penalty, f"false attestation: {reason}")
+            # A failure like any other: it surcharges later stakes and burns vouches.
+            self._record_path(
+                f"attestation-{uuid.uuid4().hex}", NETWORK, agent_id, NETWORK, 0.0, False
+            )
+            self._burn_vouches(agent_id, penalty)
+            return change
+
     # --- settlement ----------------------------------------------------------
 
     def settle_success(self, contract: TaskContract) -> SettlementResult:
@@ -195,19 +326,29 @@ class TrustEngine:
             # A micro-task can never be slashed, so it earns nothing: no risk, no reward.
             slashable = contract.spec.task_type != "micro"
             earns = qualified and slashable
-            gain = success_gain(self.reputation(worker)) if earns else 0.0
+            factor = 1.0
             if earns:
+                self._touch(contract.requester_id, worker, verifier_id)
+                factor = economics.flow_factor(*self._prior_flow(contract, verifier_id))
                 reason = "verified success"
+                if factor < 1.0:
+                    reason += f" (repeated route this epoch: paid {factor:.2%})"
             elif slashable:
                 reason = "success, but verifier not qualified"
             else:
                 reason = "micro-tasks earn no reputation"
+            gain = success_gain(self.reputation(worker)) * factor if earns else 0.0
             changes = [self._change(worker, gain, reason)]
-            if earns:  # unchecked work must not improve reliability either
+            self._record_path(
+                contract.contract_id, contract.requester_id, worker, verifier_id, gain, True
+            )
+            # Unchecked or discounted work must not improve reliability either.
+            if earns and factor == 1.0:
                 self._db.execute(
                     "UPDATE reputation SET completed = completed + 1 WHERE agent_id = ?",
                     (worker,),
                 )
+            changes += self._pay_dividends(contract, verifier_id, changes[0])
             self.release_bond(contract.contract_id)
             changes += self._pay_auditor(contract, verifier_id, qualified)
             receipt = self._issue_receipt(contract, verifier_id, Verdict.PASS, stake, qualified)
@@ -218,20 +359,31 @@ class TrustEngine:
             changes=changes,
         )
 
-    def settle_fraud(self, contract: TaskContract, reason: str) -> SettlementResult:
-        """The caller has already replayed the fraud proof."""
+    def settle_fraud(
+        self, contract: TaskContract, reason: str, *, lenient: bool = False
+    ) -> SettlementResult:
+        """The caller has already replayed the fraud proof.
+
+        `lenient` is for evidence that could be a misreading: the worker forfeits the
+        stake itself, not a multiple of it, and stays in business.
+        """
         with self._db.transaction():
             verifier_id, stake = self._check_settleable(contract)
             qualified = self.is_qualified_verifier(contract, verifier_id)
             worker = contract.worker_id
-            penalty = slash_amount(stake)
+            penalty = stake if lenient else slash_amount(stake)
             self._set_bond(contract.contract_id, "slashed")
             self._log(
                 LedgerKind.SLASH,
                 worker,
                 {"contract_id": contract.contract_id, "amount": penalty, "reason": reason},
             )
-            changes = [self._change(worker, -penalty, f"fraud: {reason}")]
+            self._touch(worker)
+            label = "stake forfeited" if lenient else "fraud"
+            changes = [self._change(worker, -penalty, f"{label}: {reason}")]
+            self._record_path(
+                contract.contract_id, contract.requester_id, worker, verifier_id, 0.0, False
+            )
             self._db.execute(
                 "UPDATE reputation SET failed = failed + 1 WHERE agent_id = ?", (worker,)
             )
@@ -245,8 +397,62 @@ class TrustEngine:
             verdict=Verdict.FRAUD_PROOF,
             receipt=receipt,
             changes=changes,
-            quarantine=[worker],
+            quarantine=[] if lenient else [worker],
         )
+
+    def _prior_flow(self, contract: TaskContract, verifier_id: str) -> tuple[int, int]:
+        """Paid settlements this epoch on (this route, this requester and verifier)."""
+        rows = self._db.query(
+            "SELECT worker_id FROM settlement_paths WHERE requester_id = ? AND verifier_id = ? "
+            "AND epoch = ? AND passed = 1 AND gain > 0",
+            (contract.requester_id, verifier_id, self._epoch()),
+        )
+        return sum(row["worker_id"] == contract.worker_id for row in rows), len(rows)
+
+    def _record_path(
+        self,
+        contract_id: str,
+        requester_id: str,
+        worker_id: str,
+        verifier_id: str,
+        gain: float,
+        passed: bool,
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO settlement_paths VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                contract_id,
+                requester_id,
+                worker_id,
+                verifier_id,
+                self._epoch(),
+                gain,
+                int(passed),
+                self._clock(),
+            ),
+        )
+
+    def _pay_dividends(
+        self, contract: TaskContract, verifier_id: str, earned: ReputationChange
+    ) -> list[ReputationChange]:
+        """Pay a protege's vouchers, but never for a job their own side bought or graded."""
+        gain = earned.after - earned.before
+        flagged = self._flagged()
+        if gain <= 0 or contract.worker_id in flagged:
+            return []
+        insiders = {
+            self._agent(contract.requester_id)["owner_id"],
+            self._agent(verifier_id)["owner_id"],
+        }
+        return [
+            self._change(
+                v.voucher_id,
+                gain * config.VOUCH_DIVIDEND_SHARE,
+                f"vouch dividend: {contract.worker_id} completed verified work",
+            )
+            for v in self._standing_vouches(contract.worker_id)
+            if v.voucher_id not in flagged and self._agent(v.voucher_id)["owner_id"] not in insiders
+        ]
 
     def _check_settleable(self, contract: TaskContract) -> tuple[str, float]:
         """Return (verifier_id, escrowed stake), or refuse."""
@@ -323,9 +529,11 @@ class TrustEngine:
             self._check_escrow(review)
             weight = review_weight(self.reputation(review.reviewer_id))
             raw = config.REVIEW_IMPACT * weight * (review.stars - 3) / 2
-            epoch = int(self._clock() // config.EPOCH_SECONDS)
+            epoch = self._epoch()
             allowed = self._pair_budget(review.reviewer_id, review.target_id, epoch)
             limited = clamp(raw, -allowed, allowed)
+            if self._qualified_receipt(review.contract_id):
+                self._touch(review.reviewer_id)
             change = self._change(review.target_id, limited, f"review by {review.reviewer_id}")
             applied = change.after - change.before
             self._db.execute(
@@ -388,6 +596,15 @@ class TrustEngine:
             (review.contract_id, review.reviewer_id),
         ):
             raise EscrowGateError("this receipt was already used by this reviewer")
+
+    def _qualified_receipt(self, contract_id: str) -> bool:
+        row = self._db.one(
+            "SELECT receipt_json FROM receipts WHERE contract_id = ?", (contract_id,)
+        )
+        return bool(row) and TaskReceipt.model_validate_json(row["receipt_json"]).verifier_qualified
+
+    def _epoch(self) -> int:
+        return int(self._clock() // config.EPOCH_SECONDS)
 
     def _pair_budget(self, reviewer_id: str, target_id: str, epoch: int) -> float:
         """How far this reviewer may still move this target in this epoch."""
@@ -452,8 +669,12 @@ class TrustEngine:
         active = [v for v in self.active_vouches() if v.voucher_id == voucher_id]
         if any(v.newcomer_id == newcomer_id for v in active):
             raise VouchError("this vouch is already active")
-        if len(active) >= config.VOUCHER_MAX_ACTIVE:
-            raise VouchError(f"at most {config.VOUCHER_MAX_ACTIVE} active vouches")
+        policy = self.vouch_policy(voucher_id)
+        most = min(policy.max_proteges, config.VOUCHER_MAX_ACTIVE)
+        if len(active) >= most:
+            raise VouchError(f"at most {most} active vouches")
+        if sum(v.collateral for v in active) + collateral > policy.max_at_risk:
+            raise VouchError(f"the voucher's policy puts at most {policy.max_at_risk:g} at risk")
 
     # --- Sybil rings ---------------------------------------------------------
 

@@ -145,8 +145,15 @@ class DiscoveryEngine:
                 f"BELOW_MIN_TRUST: trust {effective:.0f} is under the required "
                 f"{spec.min_trust_score:.0f}"
             )
-        if spec.bond > 0 and self._trust.free_bond(agent_id) < spec.bond:
-            reasons.append(f"INSUFFICIENT_BOND: cannot put up a stake of {spec.bond:g}")
+        # The price this agent will really be asked for, not the spec's base price.
+        stake = (
+            spec.bond
+            # A base over the cap must not be clamped down into something affordable.
+            if spec.task_type == "micro" or spec.bond > config.MAX_BOND
+            else self._trust.quote_stake(agent_id, spec).amount
+        )
+        if stake > 0 and self._trust.free_bond(agent_id) < stake:
+            reasons.append(f"INSUFFICIENT_BOND: cannot put up a stake of {stake:g}")
         if self.open_contracts(agent_id) >= card.max_concurrent_tasks:
             reasons.append("AT_CAPACITY: already busy with other contracts")
         if self._trust.is_sybil_flagged(agent_id):

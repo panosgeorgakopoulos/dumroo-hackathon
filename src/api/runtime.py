@@ -23,9 +23,12 @@ class Runtime:
     scenario and does not hold `use()`, so the kill switch stays reachable.
     """
 
-    def __init__(self, db_path: str | Path, key_dir: str | Path | None) -> None:
+    def __init__(
+        self, db_path: str | Path, key_dir: str | Path | None, canary_rate: float = 0.0
+    ) -> None:
         self._db_path = db_path
         self._key_dir = key_dir
+        self._canary_rate = canary_rate
         self._access = threading.RLock()
         self._run_lock = threading.Lock()
         self._network = self._open(reset=False)
@@ -37,6 +40,7 @@ class Runtime:
         network = create_network(self._db_path, key_dir=self._key_dir, reset=reset)
         # A server that died mid-task left stakes locked, and nobody can finish that work.
         network.orchestrator.halt_open("left unfinished by an earlier server")
+        network.integrity.canary_rate = self._canary_rate
         return network
 
     @contextmanager

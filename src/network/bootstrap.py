@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 
@@ -75,12 +76,13 @@ def create_network(
         key_dir = Path(key_dir) if key_dir else db_path.parent / KEY_FOLDER / db_path.stem
         if reset:
             _erase(db_path, key_dir)
-    network = VeriMeshNetwork(Database(db_path), KeyStore(key_dir), clock)
+    database = Database(db_path)
     try:
+        network = VeriMeshNetwork(database, KeyStore(key_dir), clock)
         for agent, reputation in residents(network.keystore, clock):
             network.join(agent, reputation)
     except RegistrationError as error:
-        network.close()
+        database.close()
         raise RegistrationError(f"{error}; reset the network to start over") from error
     return network
 
@@ -88,9 +90,30 @@ def create_network(
 def _erase(db_path: Path, key_dir: Path) -> None:
     if db_path.exists() and db_path.stat().st_size and not _is_sqlite(db_path):
         raise RegistrationError(f"{db_path} is not a VeriMesh database; refusing to delete it")
+    if _in_use(db_path):
+        raise RegistrationError(
+            f"{db_path} is open in another program, such as a running server; "
+            "stop it first, or use another --db"
+        )
     for suffix in ("", "-wal", "-shm"):
         Path(f"{db_path}{suffix}").unlink(missing_ok=True)
     KeyStore(key_dir).wipe()
+
+
+def _in_use(path: Path) -> bool:
+    """Leaving WAL mode needs the file to itself, so SQLite tells us if anyone has it open."""
+    if not path.exists() or not path.stat().st_size:
+        return False
+    connection = sqlite3.connect(path, timeout=0)
+    try:
+        connection.execute("PRAGMA journal_mode=DELETE")
+        return False
+    except sqlite3.OperationalError as error:
+        return "locked" in str(error)
+    except sqlite3.DatabaseError:
+        return False  # damaged: a reset is how you repair it
+    finally:
+        connection.close()
 
 
 def _is_sqlite(path: Path) -> bool:

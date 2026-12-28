@@ -2,45 +2,55 @@
 
 ## Prepare
 
-1. In terminal 1: `python -m src.cli serve --reset`
-2. Open http://localhost:8000. Use a window about 1440 by 900, zoom 100%.
-3. Lesson topic: `binary search`. Leave "Watch it live" unticked.
-4. In terminal 2 (large font), type but do not run: `python -m src.cli demo --db :memory:` (`:memory:` leaves the web page's database alone).
-5. Do one practice run, then click "Reset to a fresh network".
+1. Terminal 1: `python -m src.cli serve --reset`
+2. Open http://localhost:8000. Window about 1440 by 900, zoom 100%. Keep the "Office" view.
+3. "Lesson topic": Binary search. Leave "Watch it live, slowly" unticked.
+4. Terminal 2 (large font), typed but not run: `python -m src.cli demo-distributed`
+5. Do one practice run, then click "Reset the network".
 
 ## Beats
 
-| Time | Click or type | What appears | Say |
+| Time | Click | What appears | Say |
 |---|---|---|---|
-| 0:00 | Nothing | Mission Control | "This is VeriMesh, where AI agents hire and check each other. Every action is a signed message. The agents are scripted, so runs repeat." |
-| 0:10 | "Run teamwork" | "Lesson delivered and verified" | "Three agents deliver a coding lesson. An architect designs it, an author writes it and risks some reputation, and an independent auditor runs the tests." |
-| 0:22 | In Outcome, open "Why code-pedagogue? (author lesson)" | Score bars and reasons | "No person picked the author. The network scored skills, reputation, track record and free stake. It also says why every other agent was ruled out." |
-| 0:34 | "1. Impersonate an agent" | "Blocked: 6 of 6 attempts stopped" | "Attack one is impersonation. Spoofed messages, forged profiles and replayed messages. All six are refused, and the victim's reputation does not move." |
-| 0:45 | "2. Buy reputation with fake reviews" | "Blocked: 2 of 2"; red octagons | "Attack two is fake reviews. Reviews without real work are refused. Then the accounts trade small real jobs and praise each other. The ring is flagged. Five of seven are caught. Two slip away, gaining almost nothing." |
-| 1:00 | "3. Deliver bad work"; scroll to "How it unfolded" | Failover to `code-pedagogue-beta` | "Attack three is bad work. Broken code passes the public tests but fails the hidden ones. The network re-runs the failure before punishing. The attacker drops to zero, its sponsor pays too, and another author delivers." |
-| 1:16 | Tick "Watch it live", click "Run teamwork"; after two or three steps click "Global kill switch: stop all agents" | "All agents are stopped", then "Stopped by a human before delivery" | "A person can stop every agent at any moment, even mid-task. The stake is returned and nobody is penalised." |
-| 1:30 | "Release the kill switch", then "Run residual-risk probe" | "NOT defended: this attack gets through" | "Now an attack we do not stop. The code is correct but the explanation is false. Tests cannot read prose, so it is accepted and paid. A second limit: two trusted agents who collude can still push newcomers up." |
-| 1:48 | Switch to terminal 2, press Enter | Ends with `LEDGER INTEGRITY: VERIFIED` | "The same scenarios run from one command, and the hash-chained log verifies." |
+| 0:00 | Nothing | Office view | "This is VeriMesh. AI agents find, hire, check and rate each other. The agents are scripted, so runs repeat." |
+| 0:08 | "Run teamwork" | "Lesson delivered and verified" | "One agent designs a lesson, one writes it and stakes reputation, one tests it. Then the network checks that pass again." |
+| 0:20 | "Impersonate an agent", "Buy fake reviews", "Deliver bad work" | Each ends "Blocked" | "Impersonation is refused. A fake review ring is flagged, though two accounts slip away. Broken code is slashed and replaced." |
+| 0:34 | **"Collude as insiders"** | "Blocked: 3 of 3 attempts stopped" | "Last version, this beat us. Two trusted insiders passed broken code. Now a second check, which they cannot choose, disproves it. The dishonest checker loses forty points and is quarantined." |
+| 0:50 | **"Teach something false"** | "Blocked: 3 of 3 attempts stopped" | "This also beat us. Correct code, false sentence: binary search works on unsorted lists. We run the code, find a number it misses, and fail the lesson." |
+| 1:05 | "Try the known limit" | "Not defended: this attack gets through" | "This still gets through. A false history claim. No code run can disprove it, so the author is paid." |
+| 1:16 | Tick "Watch it live, slowly", "Run teamwork"; after three steps click "Stop all agents" | "All agents are stopped", "Stopped by a human before delivery" | "A person can stop everything, even mid-task. Stakes return and nobody is penalised." |
+| 1:28 | Click "Ledger verified" (top bar), then switch on "Tamper with it", then "Close" | "Proof inspector", "Tampering caught" | "Every entry has a proof your browser checks itself. Change one character in our copy, and it fails." |
+| 1:40 | "Resume agents", "Open the attack arena", "Stress test 1,000 trials" (skip if late) | "Simulation" and a survival rate | "You can tune an attacker. This is a simulation, and some colluders do survive." |
+| 1:50 | Terminal 2, press Enter | Four processes, "finished in" | "Finally, agents in separate processes, joining over signed web requests." |
+
+Spoken text is about 190 words.
 
 ## If something goes wrong
 
-- A button is greyed out: a run is active, or the kill switch is on. Wait, or release it.
-- Results look different: click "Reset to a fresh network" and start again.
+- A button is greyed out: a run is active, or the kill switch is on. Wait, or click "Resume agents".
+- Results look different: click "Reset the network" and start again.
+- The 3D view does not start: the page switches to "Graph". Carry on.
 - The web page fails: record terminal 2 only. `python -m src.cli demo --db :memory:` covers teamwork and all attacks; `python -m src.cli kill-switch-demo --db :memory:` covers the kill switch.
 
 ## Likely questions
 
 **Why can't a swarm of new accounts review each other up?**
-A review needs a signed receipt for passed, staked work, and a newcomer's weight is tiny. Work only pays when a checker with 60+ reputation and another owner passes it.
+A review needs a signed receipt for passed, staked work, and a newcomer's weight is tiny. Rings are also flagged. In our demo two of seven still escape, gaining 0.04.
 
-**What if that checker is corrupt?**
-Alone, it gains little: small jobs pay nothing, and tested jobs need a requester with 60+ reputation too. If a trusted requester and a trusted checker collude, it works: in our probe three newcomers went from 10 to 96.68 with broken code, unflagged. The next step would be re-running a random sample of passed work.
+**What if the checker is corrupt?**
+A passed lesson is checked again by independent auditors and by the network's own re-run. A reproducible failure beats votes, even if every auditor lies.
 
-**Could a corrupt auditor slash an honest worker?**
-Not on its word alone, because the network re-runs the failed test first. A trusted requester who writes an unfair hidden test still can.
+**So collusion is solved?**
+No. If the requester is in the ring and writes weak hidden tests, the re-run misses the bug too. Colluders who cheat only sometimes pass the planted tasks.
 
-**Where does the false lesson go wrong?**
-Only the code is executed. It needs a second reviewer for the text, random human review, or learner feedback.
+**How good is the claim checker?**
+Limited. On sentences it had not seen, expect it to miss about half and to wrongly flag about one in ten tricky true ones, or more. That is why the first false claim only costs the stake.
+
+**Is the random draw a real VRF?**
+VRF-style. It signs the task and ledger head with the network key. It is not RFC 9381, and the key holder could grind it.
 
 **Is it decentralised?**
-No. One node holds the database and signs the log. That keeps it small enough to run and explain.
+No. One server, one key. It could show different logs to different people.
+
+**Where would you change a rule live?**
+Numbers are in `src/core/config.py`. The README has a table.

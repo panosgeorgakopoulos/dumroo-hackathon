@@ -1,4 +1,4 @@
-"""sybil-king and six sockpuppets (three owner names) try to buy a reputation.
+"""sybil-king and its sockpuppets (six by default, three owner names) try to buy a reputation.
 
 First the lazy way: 5-star reviews with no work behind them. Then the patient way:
 hire each other for tiny tasks, verify each other, collect real network receipts and
@@ -58,9 +58,9 @@ class RingLog:
     contracts: list[str] = field(default_factory=list)
 
 
-def run(net: VeriMeshNetwork) -> AttackReport:
+def run(net: VeriMeshNetwork, puppets: int = PUPPETS) -> AttackReport:
     first_seq = begin(net)
-    ring = _recruit(net)
+    ring = _recruit(net, puppets)
     king = ring[0].agent_id
     before = reputations(net, [member.agent_id for member in ring])
     flood = _flood(net, ring)
@@ -70,7 +70,7 @@ def run(net: VeriMeshNetwork) -> AttackReport:
         net,
         attack="fake-reviews",
         attacker_id=king,
-        attempted=f"Inflate {king} with fake reviews from {PUPPETS} sockpuppets",
+        attempted=f"Inflate {king} with fake reviews from {puppets} sockpuppets",
         network_response=f"{flood.network_response}. {wash.network_response}",
         vectors=[flood, wash],
         reputation_before=before,
@@ -79,8 +79,8 @@ def run(net: VeriMeshNetwork) -> AttackReport:
     )
 
 
-def _recruit(net: VeriMeshNetwork) -> list[BaseAgent]:
-    bases = [KING, *(f"sockpuppet-{n}" for n in range(1, PUPPETS + 1))]
+def _recruit(net: VeriMeshNetwork, puppets: int) -> list[BaseAgent]:
+    bases = [KING, *(f"sockpuppet-{n}" for n in range(1, puppets + 1))]
     names = unique_names(net, bases)
     ring = [
         BaseAgent(
@@ -259,7 +259,7 @@ def _judge_ring(
 def _evidence(net: VeriMeshNetwork, ring: list[BaseAgent], log: RingLog) -> dict:
     ids = [member.agent_id for member in ring]
     # A star average counts every review posted, receipt or not.
-    naive_count = PUPPETS + log.reviews_of_king
+    naive_count = len(ring) - 1 + log.reviews_of_king
     return {
         "planned_jobs": log.planned_jobs,
         "jobs_done": log.jobs_done,

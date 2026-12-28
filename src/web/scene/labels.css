@@ -1,0 +1,20 @@
+.cast-label {
+  display: flex;
+  gap: 0.45em;
+  align-items: baseline;
+  padding: 2px 8px 3px;
+  border-radius: 4px;
+  background: rgb(13 17 20 / 82%);
+  border: 1px solid #2b3439;
+  color: #ece6d8;
+  font: 500 12px/1.35 "Schibsted Grotesk", system-ui, sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.cast-score {
+  color: #d2a24c;
+  font-variant-numeric: tabular-nums;
+}
+.cast-label.is-bad { border-color: #d9603b; }
+.cast-label.is-bad .cast-score { color: #f08a68; }
+.cast-label.is-selected { border-color: #d2a24c; }

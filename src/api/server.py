@@ -8,11 +8,13 @@ from pathlib import Path
 from types import FrameType
 
 from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.agents.topics import TOPICS
+from src.api import arena, proofs, protocol
 from src.api.events import ledger_stream
 from src.api.runtime import BusyError, Runtime
 from src.api.security import install_security
@@ -82,14 +84,31 @@ class NotFoundError(Exception):
         self.code = code
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse({"error": code, "message": message}, status_code=status)
+def _printable(text: object) -> str:
+    """Callers can send lone surrogates, which JSON accepts and UTF-8 cannot encode."""
+    return str(text).encode("utf-8", "replace").decode()
+
+
+def _error(status: int, code: str, message: str, **extra: object) -> JSONResponse:
+    body = {"error": code, "message": _printable(message), **extra}
+    return JSONResponse(body, status_code=status)
 
 
 def _install_errors(app: FastAPI) -> None:
     @app.exception_handler(exceptions.VeriMeshError)
     def domain_error(_: Request, exc: exceptions.VeriMeshError) -> JSONResponse:
         return _error(ERROR_STATUS.get(type(exc), 400), exc.code, str(exc))
+
+    @app.exception_handler(RequestValidationError)
+    def invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # The rejected input is not echoed: values such as NaN have no JSON form.
+        detail = [
+            {"loc": [_printable(part) for part in item["loc"]], "msg": _printable(item["msg"]),
+             "type": item["type"]}
+            for item in exc.errors()
+        ]  # fmt: skip
+        said = "; ".join(f"{'.'.join(item['loc'])}: {item['msg']}" for item in detail)
+        return _error(422, "invalid_request", said, detail=detail)
 
     @app.exception_handler(NotFoundError)
     def not_found(_: Request, exc: NotFoundError) -> JSONResponse:
@@ -216,9 +235,11 @@ def _run_routes(app: FastAPI, runtime: Runtime) -> None:
 
 
 def create_app(
-    db_path: str | Path = config.DEFAULT_DB_PATH, key_dir: str | Path | None = None
+    db_path: str | Path = config.DEFAULT_DB_PATH,
+    key_dir: str | Path | None = None,
+    canary_rate: float = 0.0,
 ) -> FastAPI:
-    runtime = Runtime(db_path, key_dir)
+    runtime = Runtime(db_path, key_dir, canary_rate)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -232,6 +253,8 @@ def create_app(
     _read_routes(app, runtime)
     _control_routes(app, runtime)
     _run_routes(app, runtime)
+    for extension in (proofs, protocol, arena):
+        extension.install(app, runtime)
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
     return app
 
@@ -240,7 +263,7 @@ def serve(db_path: str | Path, port: int = config.PORT) -> None:
     """Run on localhost only, and end open event streams as soon as Ctrl+C arrives."""
     import uvicorn
 
-    app = create_app(db_path)
+    app = create_app(db_path, canary_rate=config.CANARY_RATE)
 
     class Server(uvicorn.Server):
         def handle_exit(self, sig: int, frame: FrameType | None) -> None:

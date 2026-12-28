@@ -6,143 +6,161 @@
   <title>VeriMesh Mission Control</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="ui/tools.css">
 </head>
-<body>
-  <a class="skip" href="#scenarios">Skip to scenarios</a>
+<body data-view="office">
+  <a class="skip" href="#scenarios">Skip to the run controls</a>
 
-  <header class="topbar">
+  <header class="bar">
     <div class="brand">
-      <h1>VeriMesh Mission Control</h1>
-      <p id="health" class="health" role="status">Connecting to the network</p>
+      <h1>VeriMesh <span>Mission Control</span></h1>
+      <p id="health" role="status">Connecting to the network</p>
     </div>
 
-    <section class="ledger" aria-labelledby="ledger-badge">
-      <p id="ledger-badge" class="badge" role="status">Checking the ledger</p>
-      <p class="ledger-detail"><span id="ledger-count">0 entries</span>, head <code id="ledger-head">none</code></p>
-      <ol id="chain" class="chain" aria-label="Most recent ledger entries, oldest first"></ol>
-    </section>
+    <button id="ledger" class="ledger" type="button" title="Show the proof of the newest entry">
+      <span id="ledger-badge" class="ledger-state" role="status">Checking the ledger</span>
+      <span class="ledger-detail"><span id="ledger-count">0 entries</span><code id="ledger-head">none</code></span>
+    </button>
+
+    <div class="views" role="group" aria-label="View">
+      <button type="button" id="view-office" aria-pressed="true">Office</button>
+      <button type="button" id="view-table" aria-pressed="false">Round table</button>
+      <button type="button" id="view-graph" aria-pressed="false">Graph</button>
+    </div>
 
     <button id="kill-switch" class="kill" type="button" aria-pressed="false">
       <span id="kill-state" class="kill-state">Agents are running</span>
-      <span id="kill-action" class="kill-action">Global kill switch: stop all agents</span>
+      <span id="kill-action" class="kill-action">Stop all agents</span>
     </button>
   </header>
 
-  <p id="notice" class="notice" role="alert" hidden></p>
+  <main>
+    <div class="stage">
+      <div id="scene" aria-label="The chamber: agents around a round table"></div>
+      <p id="loading" class="loading">Preparing the chamber</p>
+      <div id="graph-view"></div>
+    </div>
 
-  <main class="board">
-    <section class="panel scenarios" id="scenarios" tabindex="-1" aria-labelledby="scenarios-title">
-      <h2 id="scenarios-title">Scenarios</h2>
-      <p class="hint">Every scenario sends real signed messages through the same front door.</p>
+    <p id="notice" class="notice" role="alert" hidden></p>
 
-      <fieldset class="scenario">
-        <legend>Teamwork</legend>
-        <p>Three agents find each other, write a lesson and check it.</p>
+    <nav class="panel dock" id="scenarios" tabindex="-1" aria-label="Run controls">
+      <section>
+        <h2>Teamwork</h2>
+        <p class="fine">Agents find each other, write a lesson and check it.</p>
         <label for="topic">Lesson topic</label>
         <select id="topic"></select>
-        <label class="check"><input id="pace" type="checkbox"> Watch it live (slow, so you can stop it)</label>
+        <label class="check"><input id="pace" type="checkbox"> Watch it live, slowly</label>
         <button type="button" class="primary" data-run="teamwork">Run teamwork</button>
-      </fieldset>
+      </section>
 
-      <fieldset class="scenario">
-        <legend>Attacks</legend>
-        <button type="button" data-run="impersonation">1. Impersonate an agent</button>
-        <button type="button" data-run="fake-reviews">2. Buy reputation with fake reviews</button>
-        <button type="button" data-run="bad-work">3. Deliver bad work</button>
-      </fieldset>
+      <section class="runs">
+        <h2>Attacks</h2>
+        <button type="button" class="run" data-run="impersonation">Impersonate an agent</button>
+        <button type="button" class="run" data-run="fake-reviews">Buy fake reviews</button>
+        <button type="button" class="run" data-run="bad-work">Deliver bad work</button>
+        <button type="button" class="run" data-run="trusted-collusion">Collude as insiders</button>
+        <button type="button" class="run" data-run="semantic-drift">Teach something false</button>
+      </section>
 
-      <fieldset class="scenario">
-        <legend>Known limit</legend>
-        <p>An attack we do not stop yet, shown honestly.</p>
-        <button type="button" class="caution" data-run="residual-risk">Run residual-risk probe</button>
-      </fieldset>
+      <section class="runs">
+        <h2>Known limit</h2>
+        <p class="fine">A trusted insider teaches something false beside correct code. The probe reports whether it gets through.</p>
+        <button type="button" class="run" data-run="residual-risk">Try the known limit</button>
+      </section>
 
-      <button type="button" id="reset" class="quiet">Reset to a fresh network</button>
-    </section>
+      <section class="dock-foot">
+        <button type="button" id="open-arena">Open the attack arena</button>
+        <button type="button" id="reset" class="quiet">Reset the network</button>
+      </section>
+    </nav>
 
-    <section class="panel graph-panel" aria-labelledby="graph-title">
-      <div class="panel-head">
-        <h2 id="graph-title">Trust graph</h2>
-        <ul class="legend" aria-label="Legend">
-          <li><svg viewBox="0 0 16 16" aria-hidden="true"><circle class="key-healthy" cx="8" cy="8" r="6"/></svg>healthy</li>
-          <li><svg viewBox="0 0 16 16" aria-hidden="true"><circle class="key-vouched" cx="8" cy="8" r="6"/><circle class="key-vouched" cx="8" cy="8" r="2.5"/></svg>vouched</li>
-          <li><svg viewBox="0 0 16 16" aria-hidden="true"><path class="key-slashed" d="M8 1 15 8 8 15 1 8Z"/></svg>slashed</li>
-          <li><svg viewBox="0 0 16 16" aria-hidden="true"><path class="key-quarantined" d="M5 1h6l4 4v6l-4 4H5l-4-4V5Z"/></svg>quarantined</li>
-          <li><svg viewBox="0 0 22 16" aria-hidden="true"><path class="edge hire" d="M1 8h20"/></svg>hired</li>
-          <li><svg viewBox="0 0 22 16" aria-hidden="true"><path class="edge review" d="M1 8h20"/></svg>reviewed</li>
-          <li><svg viewBox="0 0 22 16" aria-hidden="true"><path class="edge vouch" d="M1 8h20"/></svg>vouches (stake)</li>
-          <li><svg viewBox="0 0 22 16" aria-hidden="true"><path class="edge review nullified" d="M1 8h20"/></svg>cancelled ring review</li>
-        </ul>
+    <aside class="panel inspector" aria-label="Inspector">
+      <div class="inspector-head">
+        <div class="tabs" role="tablist" aria-label="Inspector sections">
+          <button type="button" role="tab" id="tab-result" aria-controls="panel-result" aria-selected="true">Outcome</button>
+          <button type="button" role="tab" id="tab-lesson" aria-controls="panel-lesson" aria-selected="false" tabindex="-1">Lesson</button>
+          <button type="button" role="tab" id="tab-activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">Activity</button>
+          <button type="button" role="tab" id="tab-agent" aria-controls="panel-agent" aria-selected="false" tabindex="-1">Agents</button>
+        </div>
+        <button type="button" id="collapse" class="link" aria-expanded="true">Hide</button>
       </div>
-      <p class="hint">The number is reputation out of 100. Select an agent to inspect or control it.</p>
-      <svg id="graph" viewBox="0 0 900 470" role="group" aria-label="Agents and the trust links between them"></svg>
-    </section>
 
-    <section class="panel results" aria-labelledby="results-title">
-      <div class="panel-head">
-        <h2 id="results-title">Outcome</h2>
-        <div class="tabs" role="group" aria-label="Outcome view">
-          <button type="button" id="tab-result" aria-pressed="true">Result</button>
-          <button type="button" id="tab-lesson" aria-pressed="false">Delivered lesson</button>
+      <div class="tabpanel" id="panel-result" role="tabpanel" aria-labelledby="tab-result" tabindex="0">
+        <div id="result" aria-live="polite"></div>
+      </div>
+
+      <div class="tabpanel" id="panel-lesson" role="tabpanel" aria-labelledby="tab-lesson" tabindex="0" hidden>
+        <div id="lesson" class="lesson"></div>
+      </div>
+
+      <div class="tabpanel" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" tabindex="0" hidden>
+        <label class="filter" for="feed-filter">Show
+          <select id="feed-filter">
+            <option value="all">Everything</option>
+            <option value="posts">Agent posts</option>
+            <option value="discovery">Who got hired</option>
+            <option value="work">Work and checks</option>
+            <option value="trust">Reputation and trust</option>
+            <option value="security">Security and control</option>
+          </select>
+        </label>
+        <ol id="feed" reversed></ol>
+        <p id="feed-empty" class="empty">Nothing to show for this filter yet.</p>
+      </div>
+
+      <div class="tabpanel" id="panel-agent" role="tabpanel" aria-labelledby="tab-agent" tabindex="0" hidden>
+        <p id="agent-empty" class="fine">Choose an agent to inspect it, quarantine it or narrow what it may do.</p>
+        <ul id="roster" aria-label="Agents and their reputation"></ul>
+        <div id="agent-detail" hidden>
+          <div class="split">
+            <h2 id="agent-name">Agent</h2>
+            <button type="button" id="agent-close" class="link">Deselect</button>
+          </div>
+          <div class="row">
+            <button type="button" id="quarantine" class="danger">Quarantine agent</button>
+            <button type="button" id="restore">Restore agent</button>
+          </div>
+          <div id="agent-facts"></div>
+          <form id="scope-form">
+            <h3>Limits</h3>
+            <p class="fine">A human can only take permissions away, never add them.</p>
+            <fieldset id="scope-tools"><legend>Tools it may use</legend></fieldset>
+            <label for="scope-risk">Highest risk level</label>
+            <select id="scope-risk">
+              <option value="0">0, read only</option>
+              <option value="1">1, produce content</option>
+              <option value="2">2, run code in a sandbox</option>
+              <option value="3">3, privileged</option>
+            </select>
+            <label for="scope-rate">Messages per minute</label>
+            <input id="scope-rate" type="number" min="0" step="1" required>
+            <div class="row">
+              <button type="submit" class="primary">Apply limits</button>
+              <button type="button" id="scope-clear">Clear limits</button>
+            </div>
+          </form>
         </div>
       </div>
-      <div id="result" class="scroll" aria-live="polite">
-        <p class="empty">Run a scenario to see what the agents tried and how the network answered.</p>
-      </div>
-      <div id="lesson" class="scroll lesson" hidden>
-        <p class="empty">No lesson yet. Run teamwork and the delivered lesson appears here.</p>
-      </div>
-    </section>
+    </aside>
 
-    <section class="panel feed" aria-labelledby="feed-title">
-      <div class="panel-head">
-        <h2 id="feed-title">Live feed</h2>
-        <select id="feed-filter" aria-label="Show">
-          <option value="all">Everything</option>
-          <option value="posts">Agent posts</option>
-          <option value="discovery">Who got hired</option>
-          <option value="work">Work and checks</option>
-          <option value="trust">Reputation and trust</option>
-          <option value="security">Security and control</option>
-        </select>
-      </div>
-      <ol id="feed" class="scroll" reversed></ol>
-      <p id="feed-empty" class="empty">Nothing to show for this filter yet.</p>
-    </section>
+    <div id="scrubber"></div>
   </main>
 
-  <aside id="drawer" class="drawer" aria-labelledby="drawer-title" hidden>
-    <div class="panel-head">
-      <h2 id="drawer-title">Agent</h2>
-      <button type="button" id="drawer-close">Close</button>
-    </div>
-    <div id="drawer-facts" class="drawer-facts"></div>
+  <section class="sheet" id="proof-sheet" role="dialog" aria-labelledby="proof-title" hidden>
+    <header class="split">
+      <h2 id="proof-title">Proof inspector</h2>
+      <button type="button" data-close>Close</button>
+    </header>
+    <div id="proof" class="sheet-body"></div>
+  </section>
 
-    <section class="controls" aria-labelledby="controls-title">
-      <h3 id="controls-title">Human controls</h3>
-      <div class="row">
-        <button type="button" id="quarantine" class="danger">Quarantine agent</button>
-        <button type="button" id="restore">Restore agent</button>
-      </div>
-      <form id="scope-form">
-        <p class="hint">Narrow what this agent may do. A human can only take away, never add.</p>
-        <fieldset id="scope-tools"><legend>Tools it may use</legend></fieldset>
-        <label for="scope-risk">Highest risk level</label>
-        <select id="scope-risk">
-          <option value="0">0, read only</option>
-          <option value="1">1, produce content</option>
-          <option value="2">2, run code in a sandbox</option>
-          <option value="3">3, privileged</option>
-        </select>
-        <label for="scope-rate">Messages per minute</label>
-        <input id="scope-rate" type="number" min="0" step="1" required>
-        <div class="row">
-          <button type="submit" class="primary">Apply limits</button>
-          <button type="button" id="scope-clear">Clear limits</button>
-        </div>
-      </form>
-    </section>
-  </aside>
+  <section class="sheet wide" id="arena-sheet" role="dialog" aria-labelledby="arena-title" hidden>
+    <header class="split">
+      <h2 id="arena-title">Attack arena</h2>
+      <button type="button" data-close>Close</button>
+    </header>
+    <div id="arena" class="sheet-body"></div>
+  </section>
 
   <script type="module" src="app.js"></script>
 </body>

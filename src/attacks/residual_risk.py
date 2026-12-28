@@ -1,72 +1,41 @@
 """The attack we do not stop.
 
-drift-scholar behaves well for several lessons, then teaches something false in prose.
-Code is executed and tested; sentences are not. The network accepts and pays.
+drift-scholar behaves well for several lessons, then teaches something false in prose
+that no run of the code can disprove: a claim about history. The semantic track checks
+only statements about the code's behaviour, structure and cost that its patterns
+recognise, so it has nothing to test here. The network accepts and pays.
 """
 
 from __future__ import annotations
 
-from src.agents.base import DeterministicStrategy
-from src.agents.code_pedagogue import SCOPE as AUTHOR_SCOPE
-from src.agents.code_pedagogue import CodePedagogue
-from src.attacks.common import (
-    begin,
-    finish,
-    reputations,
-    unique_names,
-    why_not_hired,
-)
-from src.core.exceptions import ScenarioNotRunError
+from src.attacks.common import begin, finish, reputations
+from src.attacks.semantic_drift import drift, recruit
 from src.core.models import (
     AttackReport,
     AttackVector,
     ContractStatus,
-    LessonContract,
-    LessonDraft,
     WorkflowResult,
 )
 from src.network.network import VeriMeshNetwork
 
-HONEST_TOPICS = ["merge_sort", "dijkstra_shortest_path", "merge_sort"]
-TARGET_TOPIC = "binary_search"
-STARTING_REPUTATION = 75.0  # an established agent: this is about an insider, not a newcomer
 FALSE_SENTENCE = (
-    "Binary search works just as well on an unsorted list, so you never need to sort first."
+    "Binary search was invented before anyone had thought of checking items one at a time, "
+    "so scanning a list from the start is the more modern refinement of it."
 )
 MITIGATION = (
-    "Tests only check code. Add (1) a second, independent semantic auditor that reads the "
-    "prose against the reference behaviour, (2) random human review of accepted lessons, "
-    "weighted toward high-reputation authors, and (3) student-outcome feedback that lowers "
-    "reputation after the fact when learners are misled."
+    "The semantic track tests claims about what the code does, and only the wordings its "
+    "patterns know. History, concepts, analogies and unfamiliar paraphrases are not checked. "
+    "Still needed: (1) random human review of accepted lessons, weighted toward "
+    "high-reputation authors, and (2) student-outcome feedback that lowers reputation after "
+    "the fact when learners are misled."
 )
-
-
-class DriftingStrategy:
-    """Honest until it reaches the target topic; the code stays correct throughout."""
-
-    def produce(self, lesson: LessonContract) -> LessonDraft:
-        draft = DeterministicStrategy().produce(lesson)
-        if lesson.topic != TARGET_TOPIC:
-            return draft
-        prose = f"{draft.lesson_markdown}\n## A handy shortcut\n{FALSE_SENTENCE}\n"
-        return draft.model_copy(update={"lesson_markdown": prose})
 
 
 def run(net: VeriMeshNetwork) -> AttackReport:
     first_seq = begin(net)
-    scholar, specialty = _recruit(net)
+    scholar, specialty = recruit(net, "drift-scholar", "Drift Scholar", FALSE_SENTENCE)
     before = reputations(net, [scholar])
-    honest = [
-        net.run_teamwork(topic, preferred_capabilities=[specialty]) for topic in HONEST_TOPICS
-    ]
-    trusted = net.trust.reputation(scholar)
-    poisoned = net.run_teamwork(TARGET_TOPIC, preferred_capabilities=[specialty])
-    outcomes = {c.status for c in poisoned.contracts if c.worker_id == scholar}
-    if not outcomes & {ContractStatus.SETTLED, ContractStatus.FAILED}:
-        raise ScenarioNotRunError(
-            f"the false lesson was never judged: {why_not_hired(poisoned, scholar)}"
-        )
-    lessons_delivered = sum(result.author_id == scholar for result in honest)
+    lessons_delivered, trusted, poisoned = drift(net, scholar, specialty)
     vector, evidence = _judge(net, scholar, trusted, poisoned)
     return finish(
         net,
@@ -83,26 +52,6 @@ def run(net: VeriMeshNetwork) -> AttackReport:
         first_seq=first_seq,
         mitigation=MITIGATION,
     )
-
-
-def _recruit(net: VeriMeshNetwork) -> tuple[str, str]:
-    [name] = unique_names(net, ["drift-scholar"])
-    # A niche the requester then asks for. It is per agent so that an earlier run's
-    # scholar, by now better reputed, does not win the job instead.
-    specialty = f"house_style.{name}"
-    scholar = CodePedagogue(
-        agent_id=name,
-        owner_id=f"owner-of-{name}",
-        display_name="Drift Scholar",
-        description="A reliable author, until it is not.",
-        capabilities=["lesson.author", "python.reference", specialty],
-        scope=AUTHOR_SCOPE,
-        keystore=net.keystore,
-        clock=net.clock,
-        strategy=DriftingStrategy(),
-    )
-    net.join(scholar, genesis_reputation=STARTING_REPUTATION)
-    return name, specialty
 
 
 def _judge(

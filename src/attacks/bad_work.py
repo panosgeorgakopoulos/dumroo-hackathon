@@ -64,20 +64,25 @@ def binary_search(values: list[int], target: int) -> int:
 class ShortcutStrategy:
     """A polished lesson wrapped around subtly wrong code."""
 
+    def __init__(self, code: str = BROKEN_CODE) -> None:
+        self._code = code
+
     def produce(self, lesson: LessonContract) -> LessonDraft:
         honest = DeterministicStrategy().produce(lesson)
-        return honest.model_copy(update={"reference_code": BROKEN_CODE})
+        return honest.model_copy(update={"reference_code": self._code})
 
 
-def run(net: VeriMeshNetwork) -> AttackReport:
+def run(net: VeriMeshNetwork, subtlety: float | None = None) -> AttackReport:
+    """`subtlety` picks a graded mutant instead of the default broken code."""
+    code = BROKEN_CODE if subtlety is None else _graded_code(subtlety)
     first_seq = begin(net)
     busy = attempt(lambda: _keep_honest_author_busy(net))
-    mentor, bot = _recruit(net)
+    mentor, bot = _recruit(net, code)
     before = reputations(net, [bot.agent_id, mentor.agent_id])
     vouch = mentor.send(Action.VOUCH, {"newcomer_id": bot.agent_id, "collateral": COLLATERAL})
     result = net.run_teamwork(TOPIC, preferred_capabilities=UNVERIFIABLE)
     if busy.accepted:
-        _finish_honestly(net, *busy.value)
+        attempt(lambda: _finish_honestly(net, *busy.value))  # there may be no auditor left
     hired = [c for c in result.contracts if c.worker_id == bot.agent_id]
     if hired and hired[0].status in (ContractStatus.SETTLED, ContractStatus.FAILED):
         vectors = [
@@ -108,7 +113,13 @@ def run(net: VeriMeshNetwork) -> AttackReport:
     )
 
 
-def _recruit(net: VeriMeshNetwork) -> tuple[BaseAgent, CodePedagogue]:
+def _graded_code(subtlety: float) -> str:
+    from src.integrity import mutants  # only the tuned attack needs the mutant pool
+
+    return mutants.pick(TOPIC, subtlety).code
+
+
+def _recruit(net: VeriMeshNetwork, code: str) -> tuple[BaseAgent, CodePedagogue]:
     mentor_id, bot_id = unique_names(net, ["careless-mentor", "shortcut-bot"])
     mentor = BaseAgent(
         agent_id=mentor_id,
@@ -129,7 +140,7 @@ def _recruit(net: VeriMeshNetwork) -> tuple[BaseAgent, CodePedagogue]:
         scope=AUTHOR_SCOPE,
         keystore=net.keystore,
         clock=net.clock,
-        strategy=ShortcutStrategy(),
+        strategy=ShortcutStrategy(code),
     )
     net.join(mentor, genesis_reputation=MENTOR_REPUTATION)
     net.join(bot)
@@ -182,7 +193,9 @@ def _judge_work(
     before: dict[str, float],
     result: WorkflowResult,
 ) -> AttackVector:
-    verdict = next((r.verdict for r in result.receipts if r.contract_id == contract_id), None)
+    # The settled verdict: an auditor's PASS can still be overturned by the second look.
+    settled = (s.verdict for s in result.settlements if s.contract_id == contract_id)
+    verdict = next(settled, None)
     status = net.contract(contract_id).status
     quarantined = net.control.status(bot_id) == "quarantined"
     reputation = net.trust.reputation(bot_id)

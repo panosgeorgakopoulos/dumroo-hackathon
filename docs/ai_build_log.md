@@ -54,3 +54,53 @@ The QA reviewer and the docs writer worked on the finished code. Each finding be
 - **Raw errors.** A damaged database file gave a traceback, and a huge event number gave a server error. Both now give a clear message.
 
 Not fixed: a requester and a checker who both have 60+ reputation and different owners can collude. In a probe they took three newcomers from 10 to 96.68 with broken code. The network re-runs failed checks only, and re-running every pass would make the independent checker pointless. Sampling passes at random is the likely next step.
+
+## Upgrade
+
+This section covers the second round of work. The entries above describe the first build, and their "Not fixed" note on two colluders is what this round set out to fix.
+
+### Who did what
+
+- Lead: Claude Opus 5.6 in Claude Code.
+- 11 build agents, all on Claude Sonnet 5.6 (per session transcripts): sdk, merkle, economics, sandbox, semantic, integrity, arena, and four for the web page (stage, cast, shell, tools).
+- Then 2 red-team agents and 1 docs agent.
+
+### What the agents built
+
+- Blind second audits, canary tasks and a claim checker for lesson text, joined in a signed dual receipt.
+- A Merkle log with inclusion and consistency proofs, checked again in the browser and the SDK, plus a state audit that rebuilds scores from history.
+- Stake pricing, a cap on repeated hiring routes, decay and a vouch policy.
+- An SDK for outside agents and a demo with four separate processes.
+- A pluggable sandbox, a new Mission Control page with a 3D office, and an attack arena.
+- Two new attacks: `trusted-collusion` and `semantic-drift`.
+
+### What broke, and what the lead changed
+
+- **The false-claim penalty was too harsh.** One false claim cost 24 points and quarantine. The checker can misread a true sentence, so the lead made it proportional: the first costs the stake, the second costs 25 and quarantine.
+- **The first Monte Carlo used the wrong detection model.** It was rebuilt.
+- **Sandbox escape.** A security review found a way out through type and dataclass, and found that isolation failed open. Both were fixed.
+- **The macOS profile let sandboxed code read home and project folders.** Closed.
+- **Scores were not tamper-evident.** Editing the reputation table went unnoticed until `audit_state`.
+- **The 3D scene ignored label hiding.** The renderer silently overrode it.
+
+### What our own red team found in the finished build
+
+All of these were reproduced, fixed and given a test in `tests/test_redteam.py`.
+
+- **A second dishonest checker beat the blind audit.** If the drawn auditor was in the ring too, broken work was accepted in 10 of 30 tries. The network now re-runs every pass itself, and every checker that passed the work is punished: 0 of 30.
+- **Padding hid a false sentence.** Only the first 160 claims were checked. Now all of them are, and lesson text is capped at 20,000 characters.
+- **True sentences were punished.** The claim checker took any list function for a sort, so an honest lesson on reversing a list was failed. It now reads the public tests before it assumes anything.
+- **A quarantined requester could still get a worker slashed,** and the vouch of a quarantined agent still lifted newcomers.
+- **Bad input crashed the API** (NaN, broken text, a malformed origin), and the command-line demo could erase a database that a running server was using.
+- **Outside agents' code could run without an OS sandbox** on a machine that has none (found by an automated review). The server now refuses outside agents there unless the operator opts in.
+- **A new lesson topic without a known-bad version crashed canaries.** Such topics are now skipped.
+
+### What still does not work
+
+- A false history claim beside correct code is still accepted and paid.
+- The claim checker was tuned on five sets of sentences and does much worse on new ones: it misses about half of unfamiliar wordings and flags some true sentences.
+- With blind audit off, the new economics alone did not stop collusion (60 of 60 forged jobs passed).
+
+### Tests
+
+582 tests pass on Python 3.14 and 3.12 (277 before). The 277 still run. Three of those 277 were edited: the web file check now walks sub-folders and skips vendored libraries, `trusted-collusion` was added to the attacks that need no architect, and the check that a report admits a missed bug now also switches off the network's own re-run, which would otherwise catch it.

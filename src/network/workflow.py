@@ -169,7 +169,7 @@ class TeamworkRun:
         score = decision.candidates[0].composite  # best first
         self._step(
             f"{ARCHITECT_ID} hired {self.author_id} to write it "
-            f"(match score {score:.2f}, stake {spec.bond:g})"
+            f"(match score {score:.2f}, stake {contract.bond:g})"
         )
         return contract
 
@@ -217,6 +217,10 @@ class TeamworkRun:
         self.result.receipts.append(redact_receipt(receipt, self.lesson.public_tests))
         self.result.settlements.append(settlement)
         self._step(f"{auditor.agent_id} returned {_summarise(receipt)}")
+        if receipt.verdict is Verdict.PASS and settlement.verdict is not Verdict.PASS:
+            dual = settlement.dual
+            track = "blind audit" if dual and dual.code_status is not Verdict.PASS else "claim check"
+            self._step(f"the {track} overturned that pass")
         return settlement
 
     def _accept_result(self) -> None:

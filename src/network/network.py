@@ -23,9 +23,11 @@ from src.core.models import (
     SettlementResult,
     SignedEnvelope,
     TaskContract,
+    VouchPolicy,
     WorkflowResult,
 )
 from src.crypto.identity import NonceCache, verify_envelope
+from src.integrity.desk import IntegrityDesk
 from src.network import payloads, workflow
 from src.network.control import ControlPlane
 from src.network.discovery import DiscoveryEngine
@@ -52,11 +54,13 @@ class VeriMeshNetwork:
         self.discovery = DiscoveryEngine(
             db, self.ledger, self.registry, self.trust, self.control, clock
         )
-        self.orchestrator = Orchestrator(
-            db, self.ledger, self.registry, self.trust, self.control, self.discovery, clock
-        )
-        self._nonces = NonceCache(db, clock)
         self._agents: dict[str, BaseAgent] = {}
+        self.orchestrator = Orchestrator(
+            db, self.ledger, self.registry, self.trust, self.control, self.discovery, clock,
+            network_key, self._agents,
+        )  # fmt: skip
+        self.integrity = IntegrityDesk(self, network_key)
+        self._nonces = NonceCache(db, clock)
 
     # --- membership ----------------------------------------------------------
 
@@ -69,8 +73,14 @@ class VeriMeshNetwork:
         self._agents[agent.agent_id] = agent
         return self.registry.card(agent.agent_id)
 
-    def register_card(self, card: AgentCard, owner_public_key: str) -> None:
-        self._register(card, owner_public_key, None)
+    def register_card(
+        self, card: AgentCard, owner_public_key: str, genesis: float | None = None
+    ) -> None:
+        """Register a signed card. `genesis` grants starting reputation to a new agent.
+
+        Only in-process operator code may supply `genesis`, never a client request.
+        """
+        self._register(card, owner_public_key, genesis)
 
     def agent(self, agent_id: str) -> BaseAgent:
         if agent_id not in self._agents:
@@ -124,6 +134,7 @@ class VeriMeshNetwork:
             self.control.authorize(
                 envelope.sender_id, envelope.action, envelope.lease_id, tools, risk
             )
+            self.trust.tick()
             return self._dispatch(envelope)
         except VeriMeshError as error:
             self._log_rejection(envelope, error)
@@ -176,6 +187,11 @@ class VeriMeshNetwork:
                 )
             case Action.POST:
                 return self._while_live(sender, lambda: self._post(sender, message.text))
+            case Action.BID:
+                return self._while_live(sender, lambda: self._bid(sender, message))
+            case Action.SET_VOUCH_POLICY:
+                policy = VouchPolicy(voucher_id=sender, **dict(message))
+                return self._while_live(sender, lambda: self.trust.set_vouch_policy(policy))
 
     def _while_live(self, sender: str, write: Callable[[], Any]) -> Any:
         """A human stop can land just after the guard: check again with the write."""
@@ -186,9 +202,11 @@ class VeriMeshNetwork:
     def _settle(self, sender: str, message: payloads.SubmitVerdict) -> SettlementResult:
         result = self.orchestrator.submit_verdict(sender, message.receipt)
         self._quarantine(result.quarantine, f"fraud proven on contract {result.contract_id}")
+        self.integrity.after_verdict(sender, message.receipt.receipt_id)
         return result
 
     def _review(self, review: ReviewSubmission) -> ReviewOutcome:
+        self.control.check_live(review.target_id)  # praise must not lift a stopped agent
         outcome = self.trust.submit_review(review)
         if outcome.sybil_report and outcome.sybil_report.flagged:
             self._quarantine(outcome.sybil_report.members, "member of a fake-review ring")
@@ -196,6 +214,10 @@ class VeriMeshNetwork:
 
     def _post(self, sender: str, text: str) -> LedgerEntry:
         return self.ledger.append(LedgerKind.POST, sender, sender, {"text": text})
+
+    def _bid(self, sender: str, bid: payloads.Bid) -> LedgerEntry:
+        """An offer to work. It is public and promises nothing: discovery still decides."""
+        return self.ledger.append(LedgerKind.BID, sender, bid.topic, bid.model_dump())
 
     def _quarantine(self, agent_ids: Sequence[str], reason: str) -> None:
         for agent_id in agent_ids:

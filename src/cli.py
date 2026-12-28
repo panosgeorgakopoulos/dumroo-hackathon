@@ -24,7 +24,9 @@ from src.core.exceptions import KillSwitchActiveError, VeriMeshError
 from src.core.models import (
     Action,
     AttackReport,
+    ClaimStatus,
     DiscoveryDecision,
+    DualVerificationReceipt,
     LedgerKind,
     ReputationChange,
     VerificationReceipt,
@@ -93,6 +95,25 @@ def print_receipt(console: Console, receipt: VerificationReceipt) -> None:
         console.print(f"  unsafe code: {escape(violation)}")
 
 
+def print_dual(console: Console, dual: DualVerificationReceipt) -> None:
+    """The network's own check of an audit: who was drawn, and what the prose claims."""
+    console.print(
+        f"\n[bold]Dual receipt[/bold]: code {dual.code_status.value}, "
+        f"text {dual.semantic_status.value}, final {dual.final_verdict.value}"
+    )
+    if dual.draw:
+        console.print(
+            f"  blind draw {dual.draw.output[:16]}: {escape(', '.join(dual.draw.chosen) or 'nobody')}"
+            f" from {len(dual.draw.pool)} independent auditor(s)"
+        )
+    for vote in dual.votes:
+        console.print(f"  {vote.source} vote: {escape(vote.auditor_id)} said {vote.verdict.value}")
+    for claim in dual.semantic.claims if dual.semantic else []:
+        if claim.status is not ClaimStatus.UNVERIFIED:
+            console.print(f"  {claim.status.value}: {escape(claim.claim)}")
+            console.print(f"    {escape(claim.evidence)}")
+
+
 def print_changes(console: Console, changes: Sequence[ReputationChange]) -> None:
     table = new_table("Agent", "Before", "After", "Reason")
     for change in changes:
@@ -116,6 +137,9 @@ def print_workflow(console: Console, result: WorkflowResult) -> None:
         print_decision(console, decision)
     for receipt in result.receipts:
         print_receipt(console, receipt)
+    for settlement in result.settlements:
+        if settlement.dual:
+            print_dual(console, settlement.dual)
     changes = [c for s in result.settlements for c in s.changes]
     changes += [review.change for review in result.reviews]
     if changes:
@@ -142,6 +166,8 @@ def print_attack(console: Console, report: AttackReport) -> None:
     console.print(f"Attacker: {escape(report.attacker_id)}. {escape(report.attempted)}")
     for vector in report.vectors:
         outcome = mark(vector.blocked, "BLOCKED", "NOT BLOCKED")
+        if vector.blocked and vector.observed != vector.expected_defense:
+            outcome = "[yellow]NOT TESTED[/yellow]"  # harmless, but the defence was never tried
         console.print(f"\n{outcome}  [bold]{escape(vector.name)}[/bold]")
         console.print(f"  attempted: {escape(vector.attempted)}")
         console.print(
@@ -168,14 +194,25 @@ def print_attack(console: Console, report: AttackReport) -> None:
 
 
 def print_ledger(console: Console, net: VeriMeshNetwork) -> bool:
+    """The chain and tree must verify, and today's scores must follow from the history."""
     check = net.ledger.verify_chain_integrity()
     console.print(f"\n{check.entries} ledger entries, head {check.head_hash[:16]}")
-    line = "LEDGER INTEGRITY: VERIFIED"
-    if not check.ok:
+    problem = None
+    if check.ok:
+        root = net.ledger.tree_head().root_hash
+        console.print(f"Merkle root {root[:16]}, signed by the network")
+        mismatches = net.ledger.audit_state().mismatches
+        for bad in mismatches:
+            line = f"{bad.agent_id} {bad.field}: ledger says {bad.ledger}, table says {bad.table}"
+            console.print(f"  {line}", markup=False)
+        if mismatches:
+            problem = f": {len(mismatches)} score(s) do not match the recorded history"
+    else:
         where = "" if check.first_bad_seq is None else f" at entry {check.first_bad_seq}"
-        line = f"LEDGER INTEGRITY: BROKEN{where}: {check.reason}"
-    console.print(line, markup=False, soft_wrap=True)
-    return check.ok
+        problem = f"{where}: {check.reason}"
+    verdict = "VERIFIED" if problem is None else f"BROKEN{problem}"
+    console.print(f"LEDGER INTEGRITY: {verdict}", markup=False, soft_wrap=True)
+    return problem is None
 
 
 # --- Scenarios -----------------------------------------------------------------
@@ -308,6 +345,13 @@ COMMANDS = {
 ALWAYS_FRESH = frozenset({"demo", "kill-switch-demo"})
 
 
+def _port(text: str) -> int:
+    port = int(text)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("choose a port from 1 to 65535")
+    return port
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -326,7 +370,12 @@ def build_parser() -> argparse.ArgumentParser:
     add("teamwork", "three agents deliver a verified lesson").add_argument("--topic", **topic)
     add("attack", "run one attack").add_argument("name", choices=list(ATTACKS))
     add("kill-switch-demo", "halt real work mid-task").add_argument("--topic", **topic)
-    add("serve", "start Mission Control").add_argument("--port", type=int, default=config.PORT)
+    add("demo-distributed", "agents as separate processes over signed HTTP").add_argument(
+        "--topic", **topic
+    )
+    add("serve", "start Mission Control").add_argument(
+        "--port", type=_port, default=config.PORT
+    )
     return parser
 
 
@@ -344,7 +393,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             console.print(f"Mission Control: http://localhost:{args.port}  (Ctrl+C to stop)")
             serve(db_path, port=args.port)
             return 0
+        if args.command == "demo-distributed":  # uses its own temporary database
+            from src.distributed.demo import run
+
+            return run(console, args.topic)
         net = create_network(db_path, reset=reset)
+        net.integrity.canary_rate = config.CANARY_RATE
         try:
             return COMMANDS[args.command](console, net, args)
         finally:

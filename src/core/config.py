@@ -51,6 +51,32 @@ VOUCH_MAX_COLLATERAL = 15.0
 VOUCHER_MAX_ACTIVE = 3
 VOUCHER_SLASH_RATIO = 0.5  # voucher loses this share of the actor's nominal slash
 
+VOUCH_DIVIDEND_SHARE = 0.05  # voucher's share of what a protege earns from verified work
+
+# --- Stake pricing (src/trust/economics.py) ----------------------------------
+STAKE_VETERAN_TASKS = 5  # verified tasks before friction starts to fall
+STAKE_VETERAN_DISCOUNT = 0.625  # a proven agent stakes this share of the base
+STAKE_VOLATILITY_SURCHARGE = 1.0  # extra share of the base at a 100% recent failure rate
+STAKE_RISK_MULTIPLIER = {0: 1.0, 1: 1.0, 2: 1.25, 3: 1.75}
+
+# --- Decay towards the baseline ----------------------------------------------
+DECAY_GRACE_SECONDS = 7 * 24 * 3600.0  # no decay while an agent is this recently active
+DECAY_HALF_LIFE_SECONDS = 30 * 24 * 3600.0  # then half the excess over baseline goes per half-life
+DECAY_BASELINE = 10.0
+
+# --- Path flow: the same requester -> worker -> verifier route -----------------
+PATH_FREE_REPEATS = 5  # full pay for this many settlements per route per epoch
+PATH_DECAY = 0.5  # then each further repeat pays this share of the one before
+
+# --- Blind audits and canaries (src/integrity/) --------------------------------
+BLIND_AUDITORS = 1  # drawn per passed audit
+BLIND_AUDITORS_HIGH_RISK = 2  # with the assigned auditor, a committee of three
+CANARY_RATE = 0.2  # share of audits followed by a planted task, in the CLI and the server
+# The claim reader can misread a true sentence, so its word alone is not a career's end:
+# below this many false claims an author loses the job and the stake, and nothing more.
+FALSE_CLAIM_STRIKES = 2
+FALSE_ATTESTATION_SLASH = 40.0  # an auditor passed work that provably fails
+
 # --- Discovery ---------------------------------------------------------------
 AUTHOR_MIN_TRUST = 40.0
 AUDITOR_MIN_TRUST = 60.0  # also the bar for a verifier to count as "qualified"
@@ -77,7 +103,7 @@ MAX_FAILOVERS = 2
 # --- Sandbox -----------------------------------------------------------------
 SANDBOX_CPU_SECONDS = 2
 SANDBOX_WALL_SECONDS = 5.0
-SANDBOX_MEMORY_BYTES = 512 * 1024 * 1024  # enforced on Linux; macOS rejects the limit
+SANDBOX_MEMORY_BYTES = 512 * 1024 * 1024  # RLIMIT_AS on Linux; polled, with a peak check, on macOS
 SANDBOX_MAX_OUTPUT_BYTES = 256 * 1024
 SANDBOX_POLL_SECONDS = 0.05  # how often a running sandbox checks the kill switch
 SANDBOX_ALLOWED_IMPORTS = frozenset(

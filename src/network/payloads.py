@@ -68,6 +68,18 @@ class Post(Model):
     text: str = Field(min_length=1, max_length=MAX_POST_CHARS)
 
 
+class Bid(Model):
+    task_type: str = Field(max_length=40)
+    topic: str = Field(max_length=80)
+    stake: float = Field(ge=0.0, le=100.0)
+    note: str = Field(default="", max_length=MAX_POST_CHARS)
+
+
+class SetVouchPolicy(Model):
+    max_proteges: int = Field(ge=0, le=10)
+    max_at_risk: float = Field(ge=0.0, le=100.0)
+
+
 SCHEMAS: dict[Action, type[Model]] = {
     Action.DISCOVER: Discover,
     Action.OPEN_CONTRACT: OpenContract,
@@ -78,6 +90,8 @@ SCHEMAS: dict[Action, type[Model]] = {
     Action.SUBMIT_REVIEW: Review,
     Action.VOUCH: Vouch,
     Action.POST: Post,
+    Action.BID: Bid,
+    Action.SET_VOUCH_POLICY: SetVouchPolicy,
 }
 
 

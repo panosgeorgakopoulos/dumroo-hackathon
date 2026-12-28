@@ -124,7 +124,43 @@ CREATE TABLE IF NOT EXISTS sybil_flags (
     flagged_at REAL NOT NULL
 );
 
--- ledger (src/storage/ledger.py) --------------------------------------------
+CREATE TABLE IF NOT EXISTS agent_activity (
+    agent_id TEXT PRIMARY KEY,
+    joined_at REAL NOT NULL,
+    last_active REAL NOT NULL,
+    decayed_at REAL NOT NULL         -- decay has been applied up to here
+);
+CREATE TABLE IF NOT EXISTS settlement_paths (
+    contract_id TEXT PRIMARY KEY,
+    requester_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    verifier_id TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    gain REAL NOT NULL,
+    passed INTEGER NOT NULL,
+    at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vouch_policies (
+    voucher_id TEXT PRIMARY KEY,
+    policy_json TEXT NOT NULL
+);
+
+-- blind audits and canaries (src/integrity/) --------------------------------
+CREATE TABLE IF NOT EXISTS canaries (
+    canary_id TEXT PRIMARY KEY,
+    auditor_id TEXT NOT NULL,
+    truth TEXT NOT NULL,
+    observed TEXT NOT NULL,
+    at REAL NOT NULL
+);
+
+-- ledger (src/storage/ledger.py, src/storage/merkle.py) ---------------------
+CREATE TABLE IF NOT EXISTS merkle_nodes (  -- full subtrees only: (level, index) -> hash
+    level INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (level, idx)
+);
 CREATE TABLE IF NOT EXISTS ledger (
     seq INTEGER PRIMARY KEY,
     timestamp REAL NOT NULL,

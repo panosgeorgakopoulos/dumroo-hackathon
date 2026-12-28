@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import time
 import uuid
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from src.agents.sandbox import run_tests, static_safety_check
 from src.core import config
@@ -16,15 +15,20 @@ from src.core.exceptions import (
     SeparationOfDutiesError,
     StandingError,
 )
-from src.core.interfaces import Clock, DatabaseAPI, LedgerAPI, TrustEngineAPI
+from src.core.interfaces import Clock, DatabaseAPI, KeyPairAPI, LedgerAPI, TrustEngineAPI
 from src.core.models import (
     Action,
+    AuditVote,
+    ClaimCheck,
+    ClaimStatus,
     ContractStatus,
+    DualVerificationReceipt,
     FraudProof,
     HiddenTestSuite,
     LedgerKind,
     LessonArtifact,
     RiskTier,
+    SemanticReport,
     SettlementResult,
     TaskContract,
     TestCase,
@@ -32,13 +36,21 @@ from src.core.models import (
     VerificationReceipt,
 )
 from src.crypto.identity import canonical_json, sha256_hex, verify_payload
+from src.integrity.blind import BlindPanel, Replayed, SecondLook
 from src.network.control import ControlPlane
 from src.network.discovery import DiscoveryEngine
 from src.network.payloads import OpenContract
 from src.network.registry import AgentRegistry
+from src.semantics import audit_lesson
+
+if TYPE_CHECKING:
+    from src.agents.base import BaseAgent
 
 OPEN_STATUSES = (ContractStatus.OPEN, ContractStatus.ACCEPTED, ContractStatus.SUBMITTED)
 VERIFY_TOOLS = ("code_execution",)
+AUTHOR_TOOL = "content_authoring"
+REPLAYS = 3  # code that passes once may still fail: try again before calling it a false alarm
+MAX_LOGGED_CHARS = 500  # claims and evidence come from agent-written prose
 
 
 class Orchestrator:
@@ -50,7 +62,9 @@ class Orchestrator:
         trust: TrustEngineAPI,
         control: ControlPlane,
         discovery: DiscoveryEngine,
-        clock: Clock = time.time,
+        clock: Clock,
+        network_key: KeyPairAPI,
+        agents: Mapping[str, BaseAgent],
     ) -> None:
         self._db = db
         self._ledger = ledger
@@ -60,6 +74,8 @@ class Orchestrator:
         self._discovery = discovery
         self._clock = clock
         self._hidden: dict[str, HiddenTestSuite] = {}  # in memory only, on purpose
+        self._key = network_key
+        self._panel = BlindPanel(db, registry, trust, control, network_key, agents)
 
     def contract(self, contract_id: str) -> TaskContract:
         row = self._db.one(
@@ -68,6 +84,13 @@ class Orchestrator:
         if row is None:
             raise ContractStateError(f"no contract '{contract_id}'")
         return TaskContract.model_validate_json(row["contract_json"])
+
+    def hidden_tests(self, contract_id: str) -> HiddenTestSuite | None:
+        """The committed hidden suite, while the contract is open.
+
+        Callers must already have checked that the asker is the assigned verifier.
+        """
+        return self._hidden.get(contract_id)
 
     def requirements(
         self, action: Action, payload: dict[str, Any]
@@ -88,6 +111,11 @@ class Orchestrator:
         if action is Action.SUBMIT_VERDICT:
             return (VERIFY_TOOLS, RiskTier.EXECUTE_SANDBOXED) if contract.lesson else nothing
         tools = contract.spec.required_tools
+        if contract.lesson:
+            # The requester writes the spec, so it must not be able to ask for less than
+            # writing a lesson really takes.
+            tools = list(dict.fromkeys([AUTHOR_TOOL, *tools]))
+            return tools, max(RiskTier.PRODUCE_CONTENT, contract.spec.max_risk_tier)
         return tools, contract.spec.max_risk_tier if tools else RiskTier.READ_ONLY
 
     # --- lifecycle -----------------------------------------------------------
@@ -99,7 +127,7 @@ class Orchestrator:
             contract = TaskContract(
                 contract_id=f"ct-{uuid.uuid4().hex[:12]}",
                 requester_id=requester_id,
-                bond=order.spec.bond,
+                bond=self._price(order),
                 opened_at=self._clock(),
                 **dict(order),
             )
@@ -179,13 +207,21 @@ class Orchestrator:
 
     def submit_verdict(self, verifier_id: str, receipt: VerificationReceipt) -> SettlementResult:
         contract = self._check_verdict(verifier_id, receipt)
-        proof = None
+        proof, reason, look, semantic = None, "", None, None
+        # Everything here runs code, so it happens outside any transaction: humans must
+        # never be blocked by it.
         if receipt.verdict is Verdict.FRAUD_PROOF:
             proof = receipt.fraud_proof
-            # Outside any transaction: the replay runs code and must not block humans.
-            reason = self._replay(contract, proof)
+            reason = self._replay(contract, proof).reason
+        elif contract.lesson:
+            look = self._second_look(contract)
+            if look.disproof is None:
+                assert contract.artifact
+                semantic = audit_lesson(
+                    contract.lesson, contract.artifact, lambda: self._check_all_live(contract)
+                )
         with self._db.transaction():
-            self._check_parties_live(contract)
+            self._check_all_live(contract)
             contract = self._expect(
                 contract.contract_id, ContractStatus.SUBMITTED, verifier_id=verifier_id
             )
@@ -196,22 +232,156 @@ class Orchestrator:
                 contract,
                 receipt=redact_receipt(receipt, public).model_dump(mode="json"),
             )
+            if look:
+                return self._settle_passed(contract, receipt, look, semantic)
             if proof is None:
                 result = self._trust.settle_success(contract)
                 self._close(contract, ContractStatus.SETTLED)
             else:
-                self._log(
-                    LedgerKind.FRAUD_PROOF,
-                    verifier_id,
-                    contract,
-                    accused_id=proof.accused_id,
-                    proof_kind=proof.kind,
-                    reason=reason,
-                    replayed=True,
-                )
+                self._log_fraud(contract, verifier_id, proof.kind, reason)
                 result = self._trust.settle_fraud(contract, reason)
                 self._close(contract, ContractStatus.FAILED)
         return result
+
+    # --- the second look -----------------------------------------------------
+
+    def _second_look(self, contract: TaskContract) -> SecondLook:
+        hidden = self._hidden.get(contract.contract_id)
+        if hidden is None:
+            raise ContractStateError("the hidden tests are no longer held: nobody can re-check")
+        head = self._ledger.head()  # fixed only now, after the work was committed
+        return self._panel.look(
+            contract,
+            hidden,
+            head.entry_hash if head else "",
+            lambda item, proof: self._replay(item, proof, thorough=True),
+            lambda: self._check_all_live(contract),
+        )
+
+    def _settle_passed(
+        self,
+        contract: TaskContract,
+        receipt: VerificationReceipt,
+        look: SecondLook,
+        semantic: SemanticReport | None,
+    ) -> SettlementResult:
+        """Settle a PASS after both tracks. Runs inside the verdict's transaction."""
+        verifier_id = receipt.auditor_id
+        disproof, false_claim = look.disproof, _false_claim(semantic)
+        final = Verdict.FRAUD_PROOF if disproof or false_claim else Verdict.PASS
+        assigned = AuditVote(
+            auditor_id=verifier_id,
+            source="assigned",
+            verdict=receipt.verdict,
+            receipt_id=receipt.receipt_id,
+        )
+        dual = self._sign_dual(
+            DualVerificationReceipt(
+                receipt_id=f"dr-{uuid.uuid4().hex[:12]}",
+                contract_id=contract.contract_id,
+                artifact_hash=receipt.artifact_hash,
+                code_status=Verdict.FRAUD_PROOF if disproof else Verdict.PASS,
+                semantic_status=semantic.status if semantic else ClaimStatus.UNVERIFIED,
+                final_verdict=final,
+                draw=look.draw,
+                votes=[assigned, *look.votes],
+                semantic=semantic,
+                issued_at=self._clock(),
+            )
+        )
+        if semantic:
+            self._log_semantic(contract, semantic)
+        self._ledger.append(
+            LedgerKind.BLIND_AUDIT,
+            "network",
+            contract.worker_id,
+            dual.model_dump(
+                mode="json",
+                include={
+                    "contract_id",
+                    "code_status",
+                    "semantic_status",
+                    "final_verdict",
+                    "draw",
+                    "votes",
+                },
+            ),
+        )
+        punished = []
+        if disproof:
+            reason = disproof.replayed.reason
+            self._log_fraud(contract, disproof.accuser, disproof.kind, reason)
+            # Before the settlement, so a false PASS is never also paid an audit fee. Code
+            # that only fails sometimes is the worker's fault, not an auditor's.
+            if disproof.replayed.consistent:
+                blind = [vote.auditor_id for vote in look.votes
+                         if vote.source == "blind" and vote.verdict is Verdict.PASS]  # fmt: skip
+                punished = [
+                    self._trust.punish_auditor(auditor, f"passed work that fails: {reason}")
+                    for auditor in (verifier_id, *blind)
+                ]
+            result = self._trust.settle_fraud(contract, reason)
+        elif false_claim:
+            # The assigned auditor checked the code, not the prose: nothing against it.
+            reason = f"false claim: {false_claim.claim[:MAX_LOGGED_CHARS]}"
+            self._log_fraud(contract, "semantic-auditor", "false_claim", reason)
+            strikes = self._false_claims_by(contract.worker_id)  # this one included
+            result = self._trust.settle_fraud(
+                contract, reason, lenient=strikes < config.FALSE_CLAIM_STRIKES
+            )
+        else:
+            result = self._trust.settle_success(contract)
+        passed = final is Verdict.PASS
+        self._close(contract, ContractStatus.SETTLED if passed else ContractStatus.FAILED)
+        return result.model_copy(
+            update={
+                "dual": dual,
+                "changes": [*punished, *result.changes],
+                "quarantine": [*result.quarantine, *(change.agent_id for change in punished)],
+            }
+        )
+
+    def _false_claims_by(self, worker_id: str) -> int:
+        proofs = self._ledger.entries(kinds=[LedgerKind.FRAUD_PROOF])
+        return sum(
+            entry.payload["proof_kind"] == "false_claim"
+            and entry.payload["accused_id"] == worker_id
+            for entry in proofs
+        )
+
+    def _sign_dual(self, dual: DualVerificationReceipt) -> DualVerificationReceipt:
+        signature = self._key.sign(dual.signing_payload())
+        return dual.model_copy(update={"network_signature": signature})
+
+    def _log_fraud(self, contract: TaskContract, actor: str, kind: str, reason: str) -> None:
+        self._log(
+            LedgerKind.FRAUD_PROOF,
+            actor,
+            contract,
+            accused_id=contract.worker_id,
+            proof_kind=kind,
+            reason=reason,
+            replayed=True,
+        )
+
+    def _log_semantic(self, contract: TaskContract, report: SemanticReport) -> None:
+        claims = [
+            {
+                "claim": check.claim[:MAX_LOGGED_CHARS],
+                "kind": check.kind,
+                "status": check.status.value,
+                "evidence": check.evidence[:MAX_LOGGED_CHARS],
+            }
+            for check in report.claims
+        ]
+        self._log(
+            LedgerKind.SEMANTIC_AUDIT,
+            "semantic-auditor",
+            contract,
+            engine=report.engine,
+            status=report.status.value,
+            claims=claims,
+        )
 
     # --- halting -------------------------------------------------------------
 
@@ -262,6 +432,12 @@ class Orchestrator:
         ) != (requester_id, order.worker_id, spec):
             raise ContractStateError("this order does not match the discovery decision it cites")
 
+    def _price(self, order: OpenContract) -> float:
+        """The spec's bond is the base price. This worker's record sets the real one."""
+        if order.spec.task_type == "micro":
+            return order.spec.bond
+        return self._trust.quote_stake(order.worker_id, order.spec).amount
+
     def _check_standing(self, requester_id: str) -> None:
         """The requester writes the hidden tests, so can get the worker slashed."""
         # Real reputation on purpose: a vouch must not buy this power.
@@ -275,6 +451,10 @@ class Orchestrator:
         """A human stop on either side means nobody is paid or slashed."""
         for agent_id in (contract.verifier_id, contract.worker_id):
             self._control.check_live(agent_id or "")
+
+    def _check_all_live(self, contract: TaskContract) -> None:
+        self._check_parties_live(contract)
+        self._control.check_live(contract.requester_id)
 
     def _check_separation(self, worker_id: str, verifier_id: str) -> None:
         worker = self._registry.card(worker_id)
@@ -297,8 +477,13 @@ class Orchestrator:
         )
         return contract
 
-    def _replay(self, contract: TaskContract, proof: FraudProof | None) -> str:
-        """Reproduce the accusation ourselves. Returns the reason, or refuses."""
+    def _replay(
+        self, contract: TaskContract, proof: FraudProof | None, thorough: bool = False
+    ) -> Replayed:
+        """Reproduce the accusation ourselves, or refuse it.
+
+        `thorough` runs every replay, to learn whether the failure is repeatable.
+        """
         lesson, artifact = contract.lesson, contract.artifact
         if lesson is None or artifact is None or proof is None:
             raise FraudProofRejectedError("there is no evidence that can be replayed")
@@ -312,7 +497,7 @@ class Orchestrator:
             violations = static_safety_check(artifact.reference_code)
             if not violations:
                 raise FraudProofRejectedError("the code passes the safety check")
-            return "unsafe code: " + "; ".join(violations)
+            return Replayed("unsafe code: " + "; ".join(violations), consistent=True)
         case = proof.counterexample
         if proof.kind != "failing_test" or case is None:
             raise FraudProofRejectedError("there is no counterexample to replay")
@@ -320,15 +505,22 @@ class Orchestrator:
         committed = [*lesson.public_tests, *(hidden.tests if hidden else [])]
         if _fingerprint(case) not in map(_fingerprint, committed):
             raise FraudProofRejectedError("the counterexample is not one of the agreed tests")
-        run = run_tests(
-            artifact.reference_code,
-            lesson.function_name,
-            [case],
-            abort_check=lambda: self._check_parties_live(contract),
-        )
-        if run.results[0].passed:
+        outcomes: list[bool] = []
+        for _ in range(REPLAYS):
+            run = run_tests(
+                artifact.reference_code,
+                lesson.function_name,
+                [case],
+                abort_check=lambda: self._check_parties_live(contract),
+            )
+            outcomes.append(run.results[0].passed)
+            if not thorough and not outcomes[-1]:
+                break
+        if all(outcomes):
             raise FraudProofRejectedError("the code passes the counterexample on replay")
-        return f"failed test '{case.name}'"
+        if any(outcomes):
+            return Replayed(f"non-deterministic code at test '{case.name}'", consistent=False)
+        return Replayed(f"failed test '{case.name}'", consistent=True)
 
     def _expect(self, contract_id: str, status: ContractStatus, **party: str) -> TaskContract:
         contract = self.contract(contract_id)
@@ -377,6 +569,21 @@ class Orchestrator:
 def _fingerprint(case: TestCase) -> bytes:
     """Exact identity: plain `==` would treat True as 1."""
     return canonical_json(case.model_dump(mode="json"))
+
+
+def _false_claim(report: SemanticReport | None) -> ClaimCheck | None:
+    """A contradiction only counts when there is something to show for it."""
+    if report is None or report.status is not ClaimStatus.CONTRADICTED:
+        return None
+    return next(
+        (
+            check
+            for check in report.claims
+            if check.status is ClaimStatus.CONTRADICTED
+            and (check.counterexample is not None or check.evidence.strip())
+        ),
+        None,
+    )
 
 
 def redact_receipt(

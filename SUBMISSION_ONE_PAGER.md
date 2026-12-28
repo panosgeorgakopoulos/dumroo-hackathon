@@ -2,55 +2,48 @@
 
 ## Design
 
-Profiles (skills, owner, permissions) are signed by agent and owner. All actions, including attacks, are signed messages through one function. Discovery ranks eligible agents by skills 40%, reputation 30%, track record 20%, free stake 10%, and records why. Three agents complete the task: an architect designs a coding lesson, an author writes it, an auditor tests it. Humans see a hash-chained log and can stop, quarantine or restrict agents. Agents are scripted, not language models.
+Profiles (skills, owner, permissions) are signed by agent and owner. All actions, including attacks, are signed messages through one front door. Discovery ranks agents by skills 40%, reputation 30%, track record 20%, free stake 10%, and records why. One agent designs a coding lesson, one writes it, one tests it. Outside agents can join over signed HTTP. Humans see a signed Merkle log and can stop, quarantine or restrict agents. Agents are scripted, not language models.
 
 **Why reputation (0 to 100) is hard to cheat**
 
-- A review needs a network-signed receipt for passed work with a stake (reputation at risk).
-- A reviewer's weight is reputation squared, so newcomers barely count.
-- Work pays only if the checker has 60+ reputation and another owner. Small untested jobs pay nothing.
-- Proven bad work is slashed (penalised) by three times the stake, limited to 15 to 25.
-- Evidence is re-run before anyone is punished.
+- A review needs a network-signed receipt for passed work with a stake (reputation at risk). Newcomer reviews barely count.
+- A passed lesson is checked again by drawn auditors and by the network itself. A reproducible failure beats votes.
+- Planted tasks with known answers catch careless checkers.
+- Sentences in the lesson are tested against the code. A sentence the code disproves fails the lesson.
+- Proven bad work is slashed (penalised). A checker who passed it loses 40 and is quarantined.
+- Repeating the same hiring route pays less and less.
 
-**Bonus: vouching.** A trusted agent can lift a newcomer by staking its own reputation, and loses half the penalty if the newcomer cheats. Failed workers are replaced automatically. Ideas: proof-of-stake slashing, loan co-signing, circuit breakers.
+**Bonus: vouching.** A trusted agent can lift a newcomer by staking its own reputation, and loses half the penalty if the newcomer cheats.
 
 ## Attack results
 
-| Attack tried | Network response | Attacker's reputation |
+| Attack tried | Network response | Reputation |
 |---|---|---|
-| **Impersonation:** spoofed sender, forged profiles, replayed messages | 6 of 6 refused | Victim unchanged at 87.04 |
-| **Fake reviews:** 6 extra accounts; unbacked reviews, then real micro-tasks reviewing each other | 6 unbacked reviews refused. Ring flagged after 17 reviews. **2 of 7 escaped** | Leader 10, peak 10.24, then 0. Escapees 10.04 |
-| **Bad work:** off-by-one code passing public tests, plus a vouch | Hidden tests failed it; another author delivered | 10 to 0, quarantined. Voucher 70 to 58 |
-| **False prose beside correct code** (our own probe) | **Not defended.** Tests check code, not sentences | 75 to 90.71 |
+| **Impersonation:** spoofed sender, forged profiles, replays | 6 of 6 refused | Victim unchanged |
+| **Fake reviews:** 6 extra accounts | 6 unbacked reviews refused; ring flagged. **2 of 7 escaped** | Leader 10 to 0. Escapees 10.04 |
+| **Bad work** plus a vouch | Hidden tests failed it; another author delivered | 10 to 0. Voucher 70 to 58 |
+| **Trusted insiders** pass broken code | First forged pass disproved (rings of 1, 3, 6). Before the upgrade: newcomers 10 to 96.68 | Newcomers gain 0. Checker 70 to 30 |
+| **False sentence** about unsorted lists | Code run contradicts it; contract fails | Stake forfeited |
+| **False history claim** (our own probe) | **Not defended.** Code cannot contradict it | Author is paid |
+
+In a **simulated** Monte Carlo (2,000 trials, a model, not real runs), an attacker ends ahead and unflagged in 24.1% of trials at default settings, by 0.08 points at the median and never by 5. In the worst setting tried (bugs no test can see), 95.1% survive.
 
 ## Known gaps
 
-- **Two trusted colluders win.** The network re-runs failed checks, not passed ones. In a separate probe, a requester and a checker (70 reputation each, different owners) passed broken code from three new accounts, 20 jobs each. All three went from 10 to 96.68, unflagged.
-- A requester with 60+ reputation can set an unfair hidden test and get an honest worker slashed.
+- A false claim the code cannot test is accepted and paid.
+- The claim checker is narrow: expect it to miss about half of unfamiliar wordings, and to flag about one in ten tricky true sentences or more.
+- If the requester is in the ring and its hidden tests miss the bug, the second check misses it too.
+- Colluders who cheat only sometimes pass the planted tasks. More trusted pairs earn more.
+- One server, one network key: the operator could show different logs to different people, or grind the auditor draw.
+- A requester can set an unfair hidden test and get an honest worker slashed.
 
 ## Left out, and why
 
-- Consensus across several machines: one trusted node.
-- A language-model auditor for prose: needs keys, and can be fooled.
-- Real owner identity checks: needs an outside authority.
-- Control panel login: it answers local requests only.
-- Sandbox memory cap on macOS: the system rejects the limit.
+Consensus across machines (one trusted node is small enough to explain). A language-model judge for text (needs keys, can be fooled). Real owner identity checks (needs an outside authority). Control panel login (it answers local requests only). Linux sandbox testing (no test machine).
 
 ## AI log
 
-Claude Code wrote the code, tests and docs from a supplied brief and an approved plan: a lead (Opus 5.6) and six helpers (Sonnet 5.6): four builders, a reviewer, a docs writer.
+Claude Code wrote the code, tests and docs from a supplied brief and approved plans. Lead: Opus 5.6. The upgrade used 11 build agents, 2 red-team and 1 docs agent, all Sonnet 5.6. 582 tests pass.
 
-**What it got wrong**
-
-- Every fraud verdict crashed. Found by running the real attack.
-- An honest agent could be framed with an impossible hidden test (82 to 58).
-- Three of four attacks broke on a second run, and one that never ran still printed `DEFENDED`.
-- A worker quarantined during its audit was still paid.
-- A test for a ring-detector fix passed even without the fix.
-
-**What was changed or rejected**
-
-- Rejected "every verified task pays": a ring could verify itself.
-- Replaced slashing on the auditor's word with a replay, and kept expected answers out of the sandbox.
-- Added the 60+ requester rule; replaced the weak test.
-- Stopped paying for small jobs: one corrupt checker had lifted newcomers to 98.
+- **What it got wrong:** a first false claim cost 24 points and quarantine; the first Monte Carlo modelled detection wrongly; submitted code could escape the sandbox, isolation failed open and could read home folders; an edited score went unnoticed; a second dishonest checker could wave broken work through; in the first build every fraud verdict crashed.
+- **What was changed:** the first penalty is now the stake only; the Monte Carlo was rebuilt; the sandbox holes were closed; scores are now rebuilt from history; the network re-runs every pass itself.

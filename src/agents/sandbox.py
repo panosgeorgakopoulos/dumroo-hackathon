@@ -7,52 +7,43 @@ and the comparison happens here.
 from __future__ import annotations
 
 import ast
-import json
 import math
-import os
-import re
-import selectors
-import signal
-import subprocess
-import sys
-import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
+from src.agents.sandbox_backends import SANDBOX_EXEC, SANDBOX_PROFILE, get_backend
 from src.core.config import (
-    KEY_FOLDER,
     SANDBOX_ALLOWED_IMPORTS,
     SANDBOX_CPU_SECONDS,
     SANDBOX_MAX_OUTPUT_BYTES,
     SANDBOX_MEMORY_BYTES,
-    SANDBOX_POLL_SECONDS,
-    SANDBOX_WALL_SECONDS,
 )
 from src.core.exceptions import SandboxError
 from src.core.interfaces import AbortCheck
 from src.core.models import TestCase, TestResult
 
-CHILD_PATH = Path(__file__).with_name("sandbox_child.py")
-SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-# No reads inside any key folder, wherever the database happens to be.
-SANDBOX_PROFILE = (
-    "(version 1)(allow default)(deny network*)(deny file-write*)"
-    f'(deny file-read* (regex #"/{re.escape(KEY_FOLDER)}/"))'
-)
+__all__ = ["SANDBOX_EXEC", "SANDBOX_PROFILE", "SandboxRun", "run_tests", "static_safety_check"]
+
 MAX_CODE_CHARS = 20_000
 
 FORBIDDEN_NAMES = frozenset(
     "eval exec compile open input breakpoint globals locals vars getattr setattr delattr "
     "exit quit help".split()
 )
+# `type` builds classes from plain dicts, so annotation names could be arbitrary strings that
+# `dataclasses` then pastes into source code. There is no safe one-argument form either:
+# `type(int)` hands back `type` itself.
+FORBIDDEN_BUILTIN_NAMES = frozenset({"type"})
+# Not rejected as identifiers (`id` is a common variable name), only absent at run time:
+# they expose memory addresses, which differ between an audit and its replay.
+UNAVAILABLE_BUILTINS = frozenset({"id", "type"})
 # Attributes that reach interpreter frames, or look up other attributes by string.
 FORBIDDEN_ATTRIBUTES = frozenset(
     "gi_frame gi_code gi_yieldfrom cr_frame cr_code ag_frame ag_code f_back f_globals "
-    "f_locals f_builtins f_code tb_frame tb_next format format_map mro".split()
+    "f_locals f_builtins f_code tb_frame tb_next format format_map mro "
+    "evaluate evaluate_bound evaluate_constraints evaluate_default evaluate_value".split()
 )
 # Allowed modules re-export others (`dataclasses.sys`), so members are allowlisted too.
 ALLOWED_MEMBERS: dict[str, frozenset[str]] = {
@@ -114,6 +105,7 @@ def static_safety_check(code: str) -> list[str]:
             continue
         violations += _check_imports(node)
         violations += _check_identifiers(node)
+        violations += _check_smuggling(node)
         if isinstance(node, ast.Attribute):
             violations += _check_attribute(node, modules)
         if isinstance(node, ast.Name) and node.id in modules and id(node) not in member_bases:
@@ -174,6 +166,18 @@ def _check_identifiers(node: ast.AST) -> list[str]:
     ]
 
 
+def _check_smuggling(node: ast.AST) -> list[str]:
+    """Ways to make code at run time that the rest of this check would never see."""
+    if isinstance(node, ast.Name) and node.id in FORBIDDEN_BUILTIN_NAMES:
+        return [f"forbidden name: {node.id}"]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value:
+        return ["forbidden string: contains a double underscore"]
+    # A metaclass receives the class namespace as a dict it can rewrite.
+    if isinstance(node, ast.keyword) and node.arg == "metaclass":
+        return ["forbidden syntax: metaclass"]
+    return []
+
+
 def _check_attribute(node: ast.Attribute, modules: dict[str, str]) -> list[str]:
     # Every underscore attribute is refused: private helpers can evaluate strings.
     if node.attr.startswith("_") or node.attr in FORBIDDEN_ATTRIBUTES:
@@ -209,120 +213,27 @@ def run_tests(
         return SandboxRun(results, ["ast_allowlist"], _elapsed_ms(started))
     if abort_check:
         abort_check()
-    request = {
+    job = {
         "code": code,
         "function_name": function_name,
         "args": [test.args for test in tests],
         "cpu_seconds": SANDBOX_CPU_SECONDS,
         "memory_bytes": SANDBOX_MEMORY_BYTES,
-        "allowed_imports": sorted(SANDBOX_ALLOWED_IMPORTS),
-        "forbidden_names": sorted(FORBIDDEN_NAMES),
+        "output_bytes": SANDBOX_MAX_OUTPUT_BYTES,
+        "allowed_members": {name: sorted(members) for name, members in ALLOWED_MEMBERS.items()},
+        "forbidden_names": sorted(FORBIDDEN_NAMES | UNAVAILABLE_BUILTINS),
     }
-    messages, failure = _run_child(request, abort_check)
+    backend = get_backend()
+    reply = backend.run(job, abort_check)
+    messages, failure = reply.messages, reply.failure
     if not messages or "layers" not in messages[0]:
         raise SandboxError(f"sandbox child did not start: {failure}")
     outcomes = {message["index"]: message for message in messages[1:]}
     results = [
         _judge(test, hidden, outcomes.get(index), failure) for index, test in enumerate(tests)
     ]
-    layers = ["ast_allowlist", "isolated_interpreter", "empty_environment", "temp_cwd"]
-    layers += ["process_group", "wall_timeout", "output_cap", *messages[0]["layers"]]
-    if _sandbox_exec_works():
-        layers.append("macos_sandbox_exec")
+    layers = ["ast_allowlist", *backend.isolation_layers(), *messages[0]["layers"]]
     return SandboxRun(results, layers, _elapsed_ms(started))
-
-
-@lru_cache(maxsize=1)
-def _sandbox_exec_works() -> bool:
-    """False off macOS, and inside an outer sandbox that forbids nesting."""
-    if not os.path.exists(SANDBOX_EXEC):
-        return False
-    probe = [SANDBOX_EXEC, "-p", SANDBOX_PROFILE, "/usr/bin/true"]
-    return subprocess.run(probe, capture_output=True, check=False).returncode == 0
-
-
-def _child_command() -> list[str]:
-    command = [sys.executable, "-I", "-S", "-B", str(CHILD_PATH)]
-    if _sandbox_exec_works():
-        return [SANDBOX_EXEC, "-p", SANDBOX_PROFILE, *command]
-    return command
-
-
-def _run_child(
-    request: dict[str, Any], abort_check: AbortCheck | None
-) -> tuple[list[dict[str, Any]], str]:
-    """Returns the child's messages and why any missing test is missing."""
-    with tempfile.TemporaryDirectory() as workdir, tempfile.TemporaryFile() as stdin:
-        stdin.write(json.dumps(request).encode())
-        stdin.seek(0)
-        process = subprocess.Popen(
-            _child_command(),
-            stdin=stdin,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=workdir,
-            env={},
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr, stopped = _collect(process, abort_check)
-        finally:
-            _kill_group(process)
-    messages = []
-    for line in stdout.split(b"\n")[:-1]:  # the last piece is empty or half-written
-        try:
-            messages.append(json.loads(line))
-        except ValueError as error:
-            raise SandboxError("sandbox child sent an unreadable message") from error
-    failure = stopped or _describe_exit(process.returncode, stderr)
-    return messages, failure
-
-
-def _collect(
-    process: subprocess.Popen[bytes], abort_check: AbortCheck | None
-) -> tuple[bytes, bytes, str]:
-    """Drain both pipes while watching the clock, the output size and `abort_check`."""
-    assert process.stdout and process.stderr
-    buffers = {process.stdout.fileno(): bytearray(), process.stderr.fileno(): bytearray()}
-    deadline = time.monotonic() + SANDBOX_WALL_SECONDS
-    stopped = ""
-    with selectors.DefaultSelector() as selector:
-        for fd in buffers:
-            selector.register(fd, selectors.EVENT_READ)
-        while selector.get_map() and not stopped:
-            if abort_check:
-                abort_check()
-            if time.monotonic() > deadline:
-                stopped = "timeout: exceeded the wall-clock limit"
-            for key, _ in selector.select(SANDBOX_POLL_SECONDS):
-                chunk = os.read(key.fd, 65536)
-                if not chunk:
-                    selector.unregister(key.fd)
-                buffers[key.fd] += chunk
-            if sum(map(len, buffers.values())) > SANDBOX_MAX_OUTPUT_BYTES:
-                stopped = "output limit exceeded"
-    stdout, stderr = buffers.values()
-    return bytes(stdout), bytes(stderr), stopped
-
-
-def _kill_group(process: subprocess.Popen[bytes]) -> None:
-    if process.poll() is None:
-        try:
-            # Give a finished child a moment to exit, so its return code stays truthful.
-            process.wait(timeout=SANDBOX_POLL_SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
-    for pipe in (process.stdout, process.stderr):
-        if pipe:
-            pipe.close()
-
-
-def _describe_exit(returncode: int, stderr: bytes) -> str:
-    if returncode == -signal.SIGXCPU:
-        return "timeout: exceeded the CPU limit"
-    detail = stderr.decode(errors="replace").strip()[-300:]
-    return f"process stopped early (exit status {returncode}) {detail}".strip()
 
 
 def _judge(
